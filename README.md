@@ -1,0 +1,43 @@
+# Pixure Flutter 版
+
+Pixure 的独立 Windows 客户端，支持 Pixiv 在线浏览和本地图库。
+
+## 运行与构建
+
+需要 Flutter 3.50.3、Visual Studio 的「使用 C++ 的桌面开发」工作负载、Python 3.10 或更新版本、Pillow，以及 Microsoft Edge。
+
+将 Flutter 和 Python 加入 PATH，在项目根目录运行以下命令。
+
+```powershell
+python -m pip install -r requirements.txt
+flutter pub get
+flutter run -d windows
+```
+
+生成 Windows 发布版时运行以下命令。可执行文件及其 DLL 和数据位于 `build/windows/x64/runner/Release/`。
+
+```powershell
+flutter build windows --release
+```
+
+程序会查找本机的 Python，可用环境变量 `PIXURE_PYTHON` 指向已有 Pillow 的 `python.exe`。
+
+## 使用
+
+- 启动打开日榜。搜索框输入关键词后按回车，也可以通过标题区返回日榜。
+- 单击作品显示侧栏预览，双击进入大图。用左右方向键或按钮翻作品页。
+- 启动时会校验专用 Edge 的 Pixiv 登录状态。「登录 Pixiv」打开专用 Edge 窗口。确认登录成功后，Pixure 会自动收起登录窗口、更新状态并回到原作品。提前关闭登录窗口可取消。
+- 点击「下载原图」保存作品全部页面。默认目录为 `%LOCALAPPDATA%\ImageOrganizer\pixiv\<作品ID>`。工具栏可调整本次会话的保存位置。
+- 切到「本地图库」并打开文件夹，或按 `Ctrl+O` 直接选目录。图库会扫描所选文件夹及其子文件夹。单击图片在右侧预览，双击看大图，右键菜单和预览面板都可以复制图片的完整路径。
+- 本地图库默认网格，Pixiv 默认瀑布流。工具栏可切换两种布局，应用会分别保存每个图库的选择。
+
+## 开发与续做
+
+- `lib/` 是 Flutter 界面和 Dart 客户端。进程间通信使用标准输入输出。
+- `bridge/` 包含桥接和 Pixiv、本地图片扫描所需的 Python 核心，Windows 构建会随应用打包这部分源码。运行需要本机 Python 和 Pillow。
+- [PROGRESS.md](PROGRESS.md) 记录已验证的流程，[TODO.md](TODO.md) 记录旧版待移植功能。
+
+```powershell
+flutter analyze
+flutter test test/widget_test.dart
+```

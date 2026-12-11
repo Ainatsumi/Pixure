@@ -1,0 +1,280 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'local_library.dart';
+import 'pixiv_source.dart';
+
+class PythonPixiv implements PixivSource, LocalLibrary {
+  Future<Process>? _starting;
+  final _pending = <int, _Pending>{};
+  final _images = <PixivImageRef, Future<String>>{};
+  var _lastId = 0;
+  var _closed = false;
+
+  @override
+  Future<List<LocalImage>> scanFolder(String path) async {
+    final result = await _request(
+      'localScan',
+      arguments: {'directory': path},
+      timeout: null,
+    ) as List;
+    return result.cast<Json>().map(LocalImage.fromJson).toList();
+  }
+
+  @override
+  Future<String> localPreview(LocalImage image, int maxEdge) async {
+    return await _request(
+      'localPreview',
+      arguments: {'path': image.path, 'maxEdge': maxEdge},
+    ) as String;
+  }
+
+  @override
+  Future<String> downloadRoot() async {
+    final hello = await _request('hello') as Json;
+    if (hello['version'] != 1) {
+      throw const PixivException('Pixure 与 Python 桥接版本不匹配。');
+    }
+    return hello['downloadRoot'] as String;
+  }
+
+  @override
+  Future<PixivLoginStatus> loginStatus() async =>
+      PixivLoginStatus.fromWire(await _request('authStatus'));
+
+  @override
+  Future<PixivLoginStatus> login() async =>
+      PixivLoginStatus.fromWire(await _request('login', timeout: null));
+
+  @override
+  Future<PixivBatch> works(String query, int page) async {
+    final result = await _request(
+      'works',
+      arguments: {'query': query, 'page': page},
+    ) as Json;
+    return (
+      works: (result['items'] as List)
+          .cast<Json>()
+          .map(PixivWork.fromJson)
+          .toList(),
+      more: result['more'] as bool,
+    );
+  }
+
+  @override
+  Future<List<PixivWork>> pages(PixivWork work) async {
+    final result = await _request(
+      'pages',
+      arguments: {'work': work.id, 'title': work.title, 'author': work.author},
+    ) as List;
+    return result.cast<Json>().map(PixivWork.fromJson).toList();
+  }
+
+  @override
+  Future<String> image(PixivImageRef image) {
+    final prior = _images.remove(image);
+    if (prior != null) {
+      _images[image] = prior;
+      return prior;
+    }
+    if (_images.length >= 1000) {
+      _images.remove(_images.keys.first);
+    }
+    late Future<String> load;
+    load =
+        _request(
+          'image',
+          arguments: {'url': image.url, 'fallback': image.fallback},
+        ).then((result) => result as String).catchError((
+          Object error,
+          StackTrace trace,
+        ) {
+          if (identical(_images[image], load)) {
+            _images.remove(image);
+          }
+          Error.throwWithStackTrace(error, trace);
+        });
+    _images[image] = load;
+    return load;
+  }
+
+  @override
+  Future<String> download(
+    PixivWork work, {
+    String? directory,
+    required DownloadProgress onProgress,
+  }) async {
+    return await _request(
+      'download',
+      arguments: {'work': work.id, 'directory': directory},
+      timeout: null,
+      onProgress: onProgress,
+    ) as String;
+  }
+
+  Future<Object?> _request(
+    String operation, {
+    Json arguments = const {},
+    Duration? timeout = const Duration(minutes: 2),
+    DownloadProgress? onProgress,
+  }) async {
+    if (_closed) throw const PixivException('Pixure 已关闭。');
+    final starting = _starting ??= _start();
+    late final Process process;
+    try {
+      process = await starting;
+    } catch (_) {
+      if (identical(_starting, starting)) _starting = null;
+      rethrow;
+    }
+    if (_closed) throw const PixivException('Pixure 已关闭。');
+    final id = ++_lastId;
+    final pending = _Pending(onProgress);
+    _pending[id] = pending;
+    try {
+      process.stdin.writeln(
+        jsonEncode({'id': id, 'op': operation, ...arguments}),
+      );
+    } catch (_) {
+      _pending.remove(id);
+      throw const PixivException('Python 桥接已断开，请重试。');
+    }
+    if (timeout == null) return pending.completer.future;
+    return pending.completer.future.timeout(
+      timeout,
+      onTimeout: () {
+        _pending.remove(id);
+        throw const PixivException('等待 Pixiv 响应超时，请重试。');
+      },
+    );
+  }
+
+  Future<Process> _start() async {
+    final environment = Platform.environment;
+    final sibling = File(Platform.resolvedExecutable).parent.path;
+    final script = [
+      if (environment['PIXURE_BRIDGE_SCRIPT'] case final String value)
+        File(value),
+      File('$sibling/data/python/pixiv_bridge.py'),
+      File('bridge/pixiv_bridge.py'),
+      File('pixure_flutter/bridge/pixiv_bridge.py'),
+    ].where((file) => file.existsSync()).firstOrNull;
+    if (script == null) throw const PixivException('找不到 Pixure 的 Python 桥接脚本。');
+
+    final explicit = environment['PIXURE_PYTHON'];
+    final desktopRuntime = File(
+      '${environment['USERPROFILE']}/.dsh/dsh-runtimes/'
+      'dsh-primary-runtime/dependencies/python/python.exe',
+    );
+    final candidates = <(String, List<String>)>[
+      if (explicit != null && explicit.isNotEmpty)
+        (explicit, [])
+      else ...[
+        if (desktopRuntime.existsSync()) (desktopRuntime.path, []),
+        ('py.exe', ['-3']),
+        ('python.exe', []),
+      ],
+    ];
+    for (final (executable, flags) in candidates) {
+      try {
+        final process = await Process.start(executable, [
+          ...flags,
+          '-X',
+          'utf8',
+          '-u',
+          script.absolute.path,
+        ]);
+        _listen(process);
+        return process;
+      } on ProcessException {
+        // Continue trying the launchers installed on this machine.
+      }
+    }
+    throw const PixivException(
+      '找不到 Python。请安装 Python 和 Pillow，或指定 PIXURE_PYTHON。',
+    );
+  }
+
+  void _listen(Process process) {
+    String diagnostic = '';
+    final errors = process.stderr
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .transform(const LineSplitter())
+        .forEach((line) => diagnostic = line);
+    final output = process.stdout
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .forEach(_onLine);
+    unawaited(process.stdin.done.then<void>((_) {}, onError: (Object _) {}));
+    unawaited(
+      () async {
+        try {
+          await Future.wait<Object?>([process.exitCode, output, errors]);
+        } finally {
+          _starting = null;
+          final missingPillow = diagnostic.contains("No module named 'PIL'");
+          _failPending(
+            PixivException(
+              missingPillow
+                  ? 'Python 缺少 Pillow，请先安装项目依赖。'
+                  : 'Python 桥接已退出，请重试。',
+            ),
+          );
+        }
+      }().catchError((Object _) {}),
+    );
+  }
+
+  void _onLine(String line) {
+    final message = jsonDecode(line) as Json;
+    final id = message['id'];
+    final pending = _pending[id];
+    if (pending == null) return;
+    if (message['progress'] case final String progress) {
+      pending.progress?.call(progress);
+      return;
+    }
+    _pending.remove(id);
+    if (message['error'] case final String failure) {
+      pending.completer.completeError(
+        PixivException(failure, code: message['code'] as String?),
+      );
+    } else {
+      pending.completer.complete(message['result']);
+    }
+  }
+
+  void _failPending(PixivException error) {
+    for (final pending in _pending.values) {
+      pending.completer.completeError(error);
+    }
+    _pending.clear();
+  }
+
+  @override
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    _failPending(const PixivException('Pixure 已关闭。'));
+    final starting = _starting;
+    if (starting != null) {
+      unawaited(
+        starting.then((process) async {
+          try {
+            await process.stdin.close();
+          } on IOException {
+            // An already exited bridge has closed the pipe.
+          }
+        }, onError: (Object _) {}),
+      );
+    }
+  }
+}
+
+class _Pending {
+  _Pending(this.progress);
+
+  final DownloadProgress? progress;
+  final completer = Completer<Object?>();
+}

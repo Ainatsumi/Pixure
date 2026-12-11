@@ -1,0 +1,304 @@
+"""Download one Pixiv work through the user's dedicated Edge session."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from http.client import HTTPException
+import json
+from pathlib import Path, PurePosixPath
+import re
+import tempfile
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from PIL import Image
+
+from .edge_session import monitor_login, open_tab
+from .library import IMAGE_EXTS
+
+_PIXIV = "https://www.pixiv.net"
+_ACCOUNT_SETTINGS = f"{_PIXIV}/setting_user.php"
+_ACCOUNT_INDICATOR = """(() => {
+    if (document.readyState === "loading" || location.origin !== "https://www.pixiv.net")
+        return {page: location.origin + location.pathname};
+    const paths = new Set([...document.links].map(link => new URL(link.href))
+        .filter(url => url.origin === location.origin).map(url => url.pathname));
+    return {
+        page: location.origin + location.pathname,
+        signedIn: paths.has("/logout.php"),
+        guest: paths.has("/login.php") && paths.has("/signup.php")
+    };
+})()"""
+_ID = r"[1-9][0-9]{0,15}"
+
+
+class PixivLoginRequired(OSError):
+    def __init__(self) -> None:
+        super().__init__("Pixiv 要求登录。请登录后重试。")
+
+
+def is_login_page(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    url = urlsplit(value)
+    if url.scheme != "https":
+        return False
+    if url.netloc == "accounts.pixiv.net":
+        return url.path.rstrip("/") == "/login"
+    return url.netloc == "www.pixiv.net" and url.path == "/login.php"
+
+
+def _account_status(indicator: object) -> str:
+    if not isinstance(indicator, dict):
+        return "unknown"
+    page = indicator.get("page")
+    if is_login_page(page):
+        return "signed_out"
+    if page in (_ACCOUNT_SETTINGS, f"{_PIXIV}/settings/account") and indicator.get("signedIn") is True:
+        return "signed_in"
+    if (
+        isinstance(page, str)
+        and re.fullmatch(rf"{re.escape(_PIXIV)}/(?:[a-z]{{2}}/?)?", page)
+        and indicator.get("guest") is True
+    ):
+        return "signed_out"
+    return "unknown"
+
+
+def read_login_status(profile: Path) -> str:
+    """Verify the account settings page in Edge and report only its login state."""
+    with open_tab(profile) as browser:
+        if browser.call("Page.navigate", url=_ACCOUNT_SETTINGS).get("errorText"):
+            return "unknown"
+        deadline = time.monotonic() + 14
+        while time.monotonic() < deadline:
+            status = _account_status(browser.evaluate(_ACCOUNT_INDICATOR))
+            if status != "unknown":
+                return status
+            time.sleep(0.25)
+    return "unknown"
+
+
+def login_automatically(profile: Path, cancel) -> str:
+    """Verify an interactive sign-in without navigating the user's login tab."""
+    login = f"{_PIXIV}/login.php?{urlencode({'return_to': _ACCOUNT_SETTINGS})}"
+
+    def observe(process, browser) -> bool:
+        try:
+            verifier = browser.call("Target.createTarget", url="about:blank", background=True, hidden=True)
+        except OSError:
+            verifier = browser.call("Target.createTarget", url="about:blank", background=True)
+        target = verifier["targetId"]
+        session = browser.call("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
+        seen_pages = False
+        active_pages = set()
+        next_probe = 0.0
+        started = time.monotonic()
+        while process.poll() is None and not cancel.is_set():
+            pages = [
+                info for info in browser.call("Target.getTargets")["targetInfos"]
+                if info["type"] == "page" and info["targetId"] != target and not info.get("subtype")
+            ]
+            now = time.monotonic()
+            if not pages:
+                if seen_pages:
+                    return False
+                if now - started >= 5:
+                    raise OSError("Pixiv 登录窗口未打开。")
+                cancel.wait(0.35)
+                continue
+            seen_pages = True
+            destinations = {
+                (info["targetId"], urlsplit(info["url"]).path) for info in pages
+                if info["url"].startswith(f"{_PIXIV}/") and not is_login_page(info["url"])
+            }
+            if now >= next_probe or destinations - active_pages:
+                browser.call("Page.navigate", session_id=session, url=_ACCOUNT_SETTINGS)
+                next_probe = now + 8
+            active_pages = destinations
+            if _account_status(browser.evaluate(_ACCOUNT_INDICATOR, session_id=session)) == "signed_in":
+                return True
+            cancel.wait(0.35)
+        return False
+
+    if monitor_login(profile, login, observe):
+        return "signed_in"
+    if cancel.is_set():
+        return "unknown"
+    # A user may close Edge just as Pixiv finishes the sign-in redirect.
+    return read_login_status(profile)
+
+
+@dataclass(frozen=True)
+class _Page:
+    url: str
+    filename: str
+    width: int
+    height: int
+    preview: str = ""
+
+
+def artwork_id(value: str) -> str:
+    value = value.strip()
+    if re.fullmatch(_ID, value):
+        return value
+    url = urlsplit(value)
+    if url.scheme == "https" and url.netloc.lower() in {"pixiv.net", "www.pixiv.net"}:
+        match = re.fullmatch(rf"/(?:[a-z]{{2}}/)?artworks/({_ID})/?", url.path)
+        if match:
+            return match[1]
+    raise ValueError("请输入 Pixiv 作品链接或作品 ID。")
+
+
+def _check_cancel(cancel) -> None:
+    if cancel is not None and cancel.is_set():
+        raise InterruptedError("已取消 Pixiv 下载。")
+
+
+def _read_pages(profile: Path, work: str, cancel) -> list[_Page]:
+    work_url = f"{_PIXIV}/artworks/{work}"
+    with open_tab(profile) as browser:
+        if browser.call("Page.navigate", url=work_url).get("errorText"):
+            raise OSError("无法打开 Pixiv 作品页，请检查网络连接。")
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            _check_cancel(cancel)
+            ready = browser.evaluate(
+                "document.readyState !== 'loading' ? location.href : ''"
+            )
+            if is_login_page(ready):
+                raise PixivLoginRequired()
+            if ready == work_url:
+                break
+            time.sleep(0.25)
+        else:
+            raise OSError("Pixiv 作品页未加载完成。请检查网络或运行 --pixiv-login。")
+
+        endpoint = json.dumps(f"/ajax/illust/{work}")
+        result = browser.evaluate(
+            f"""(async () => {{
+                try {{
+                    const read = async path => {{
+                        const res = await fetch(path, {{
+                            headers: {{Accept: "application/json"}},
+                            signal: AbortSignal.timeout(7000)
+                        }});
+                        if (res.redirected) {{
+                            const target = new URL(res.url);
+                            if (target.origin !== location.origin || target.pathname === "/login.php")
+                                return {{redirect: target.origin + target.pathname}};
+                        }}
+                        if (!res.ok) return {{status: res.status}};
+                        if (!res.headers.get("Content-Type")?.includes("application/json"))
+                            return {{status: res.status, unexpected: true}};
+                        const data = await res.json();
+                        return data.error ? {{error: true}} : {{body: data.body}};
+                    }};
+                    const detail = await read({endpoint});
+                    if (!detail.body) return detail;
+                    if (detail.body.illustType === 2) return {{animated: true}};
+                    const listed = await read({endpoint} + "/pages");
+                    if (!Array.isArray(listed.body)) return listed;
+                    return {{
+                        count: detail.body.pageCount,
+                        pages: listed.body.map(page => ({{
+                            url: page.urls?.original, preview: page.urls?.regular,
+                            width: page.width, height: page.height
+                        }}))
+                    }};
+                }} catch {{
+                    return {{network: true}};
+                }}
+            }})()"""
+        )
+    if not isinstance(result, dict) or result.get("network"):
+        raise OSError("读取 Pixiv 作品超时或连接中断。")
+    if result.get("animated"):
+        raise ValueError("目前支持静态插画，所选作品是动图。")
+    if result.get("status") == 429:
+        raise OSError("Pixiv 请求过于频繁，请稍后手动重试。")
+    if result.get("status") == 401 or is_login_page(result.get("redirect")):
+        raise PixivLoginRequired()
+    if result.get("status") == 403 or result.get("unexpected") or result.get("error") or result.get("redirect"):
+        raise OSError("Pixiv 未提供作品信息。请确认作品可访问。")
+    if "status" in result:
+        raise OSError(f"读取 Pixiv 作品失败（HTTP {result['status']}）。")
+    pages = result.get("pages")
+    if not isinstance(pages, list) or not pages or len(pages) != result.get("count"):
+        raise OSError("Pixiv 返回的页数不完整。")
+    return [_original_page(page, work, index) for index, page in enumerate(pages)]
+
+
+def _original_page(page: dict, work: str, index: int) -> _Page:
+    url = urlsplit(page.get("url") or "")
+    filename = PurePosixPath(url.path).name
+    width, height = page.get("width"), page.get("height")
+    if (
+        url.scheme != "https"
+        or url.netloc != "i.pximg.net"
+        or not url.path.startswith("/img-original/")
+        or not re.fullmatch(rf"{work}_p{index}\.[a-zA-Z0-9]+", filename)
+        or Path(filename).suffix.lower() not in IMAGE_EXTS
+        or type(width) is not int
+        or type(height) is not int
+        or min(width, height) < 1
+    ):
+        raise OSError(f"Pixiv 第 {index + 1} 页缺少有效的原图信息。")
+    return _Page(url.geturl(), filename, width, height, page.get("preview") or "")
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _download(page: _Page, destination: Path, cancel) -> None:
+    request = Request(page.url, headers={"Referer": f"{_PIXIV}/", "Accept": "image/*"})
+    try:
+        with build_opener(_NoRedirect()).open(request, timeout=15) as response, destination.open("xb") as out:
+            if response.status != 200 or not response.headers.get_content_type().startswith("image/"):
+                raise OSError(f"Pixiv 返回了无效图片：{page.filename}")
+            while chunk := response.read(256 * 1024):
+                _check_cancel(cancel)
+                out.write(chunk)
+    except HTTPError as error:
+        raise OSError(f"下载 {page.filename} 失败（HTTP {error.code}）。") from error
+    except URLError as error:
+        raise OSError(f"下载 {page.filename} 时连接失败。") from error
+    except HTTPException as error:
+        raise OSError(f"下载 {page.filename} 时图片传输中断。") from error
+    try:
+        with Image.open(destination) as image:
+            if image.size != (page.width, page.height):
+                raise OSError(f"Pixiv 原图尺寸不符：{page.filename}")
+            image.verify()
+        with Image.open(destination) as image:
+            image.load()
+    except Image.DecompressionBombError as error:
+        raise OSError(f"Pixiv 原图超出 Pillow 的解码尺寸限制：{page.filename}") from error
+
+
+def download_work(value: str, output: Path, profile: Path, on_progress=None, cancel=None) -> Path:
+    work = artwork_id(value)
+    target = output / work
+    if target.exists():
+        raise FileExistsError(f"作品目录已存在：{target}")
+    _check_cancel(cancel)
+    if on_progress:
+        on_progress(0, 0, f"正在读取 Pixiv 作品 {work}…")
+    pages = _read_pages(profile, work, cancel)
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{work}-", dir=output) as temp:
+        staging = Path(temp) / work
+        staging.mkdir()
+        for index, page in enumerate(pages):
+            _check_cancel(cancel)
+            if on_progress:
+                on_progress(index, len(pages), f"正在下载 {index + 1}/{len(pages)}")
+            _download(page, staging / page.filename, cancel)
+        _check_cancel(cancel)
+        # Windows rename fails if the destination already exists, including on concurrent imports.
+        staging.rename(target)
+    return target

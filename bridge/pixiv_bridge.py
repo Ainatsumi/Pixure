@@ -1,0 +1,194 @@
+"""JSON Lines bridge from the Flutter UI to the existing Pixure Python core."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+import json
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import traceback
+
+from PIL import Image, ImageOps
+
+# Source checkout and installed app both keep the core beside this script.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from image_organizer.config import default_home
+from image_organizer.core.library import scan_folder
+from image_organizer.core.pixiv import PixivLoginRequired, artwork_id, download_work
+from image_organizer.core.pixiv_gallery import PixivGallery, PixivItem, _image_url
+
+
+def serialize(item: PixivItem) -> dict:
+    return {
+        "id": item.work_id,
+        "title": item.title,
+        "author": item.author,
+        "width": item.width or 0,
+        "height": item.height or 0,
+        "pageCount": item.page_count,
+        "cover": {"url": item.image_url, "fallback": item.fallback_url},
+    }
+
+
+class Bridge:
+    def __init__(self) -> None:
+        self.home = default_home()
+        self.gallery = PixivGallery(self.home)
+        self.local_cache = self.home / "thumbs" / "flutter-local"
+        self.closed = threading.Event()
+        self.output_lock = threading.Lock()
+
+    def send(self, message: dict) -> None:
+        if self.closed.is_set():
+            return
+        with self.output_lock:
+            try:
+                print(json.dumps(message, ensure_ascii=False), flush=True)
+            except OSError:
+                self.closed.set()
+
+    def execute(self, request: dict) -> None:
+        request_id = request["id"]
+        try:
+            result = self.dispatch(request)
+        except FileExistsError as error:
+            self.send({"id": request_id, "error": str(error), "code": "exists"})
+        except PixivLoginRequired as error:
+            self.send({"id": request_id, "error": str(error), "code": "login_required"})
+        except (OSError, ValueError, RuntimeError, EOFError) as error:
+            self.send({"id": request_id, "error": str(error)})
+        except Exception:
+            traceback.print_exc(file=sys.stderr)
+            self.send({"id": request_id, "error": "Pixure 桥接进程处理请求失败。"})
+        else:
+            self.send({"id": request_id, "result": result})
+
+    def dispatch(self, request: dict):
+        operation = request["op"]
+        if operation == "hello":
+            return {"version": 1, "downloadRoot": str(self.home / "pixiv")}
+        if operation == "localScan":
+            directory = Path(request["directory"])
+            if not directory.is_absolute() or not directory.is_dir():
+                raise ValueError("找不到所选图片文件夹。")
+            return [
+                {"path": str(item.path), "title": item.name, "width": item.width or 0,
+                 "height": item.height or 0, "revision": f"{item.mtime}:{item.size}"}
+                for item in scan_folder(directory, cancel=self.closed)
+            ]
+        if operation == "localPreview":
+            return self.local_preview(Path(request["path"]), request["maxEdge"])
+        if operation == "authStatus":
+            return self.gallery.login_status()
+        if operation == "login":
+            return self.gallery.monitored_login(self.closed)
+        if operation == "works":
+            query = request.get("query", "")
+            page = request.get("page", 1)
+            if not isinstance(query, str) or len(query) > 300 or type(page) is not int or page < 1:
+                raise ValueError("无效的关键词或页码。")
+            items, more = self.gallery.works(query.strip(), page)
+            return {"items": [serialize(item) for item in items], "more": more}
+        if operation == "pages":
+            item = PixivItem(
+                path=self.gallery.cache,
+                work_id=artwork_id(request["work"]),
+                title=request.get("title", ""),
+                author=request.get("author", ""),
+            )
+            return [serialize(page) for page in self.gallery.pages(item)]
+        if operation == "image":
+            url = _image_url(request.get("url"))
+            if not url:
+                raise ValueError("无效的 Pixiv 预览图片。")
+            item = PixivItem(
+                path=self.gallery._cache_path(url),
+                image_url=url,
+                fallback_url=_image_url(request.get("fallback")),
+            )
+            return str(self.gallery.image_path(item))
+        if operation == "download":
+            destination = Path(request.get("directory") or self.home / "pixiv").expanduser()
+            if not destination.is_absolute():
+                raise ValueError("请选择原图的绝对保存路径。")
+
+            def progress(done, total, message):
+                self.send({"id": request["id"], "progress": message, "done": done, "total": total})
+
+            # Session operations are serialized by the worker. Closing stdin
+            # cancels an active download through the core's staging cleanup.
+            path = download_work(
+                request["work"], destination, self.gallery.profile, progress, self.closed
+            )
+            return str(path)
+        raise ValueError("未知的 Pixiv 桥接请求。")
+
+    def local_preview(self, path: Path, max_edge: int) -> str:
+        if not path.is_absolute() or max_edge not in (480, 1200, 2400):
+            raise ValueError("无效的本地预览请求。")
+        stat = path.stat()
+        identity = f"{path}|{stat.st_mtime_ns}|{stat.st_size}|{max_edge}"
+        cached = self.local_cache / f"{sha256(identity.encode('utf-8')).hexdigest()}.png"
+        if cached.is_file():
+            return str(cached)
+        self.local_cache.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=self.local_cache, delete=False) as output:
+            staged = Path(output.name)
+            try:
+                with Image.open(path) as original:
+                    original.draft("RGB", (max_edge, max_edge))
+                    image = ImageOps.exif_transpose(original)
+                    image.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+                    if image.mode not in ("RGB", "RGBA"):
+                        image = image.convert("RGBA")
+                    image.save(output, "PNG")
+                output.close()
+                try:
+                    staged.replace(cached)
+                except PermissionError:
+                    if not cached.is_file():
+                        raise
+            finally:
+                output.close()
+                staged.unlink(missing_ok=True)
+        return str(cached)
+
+
+def main() -> None:
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
+    bridge = Bridge()
+    with (
+        ThreadPoolExecutor(max_workers=1) as session,
+        ThreadPoolExecutor(max_workers=4) as images,
+        ThreadPoolExecutor(max_workers=1) as local,
+    ):
+        try:
+            for line in sys.stdin:
+                try:
+                    request = json.loads(line)
+                    if not isinstance(request, dict) or type(request.get("id")) is not int:
+                        continue
+                    operation = request["op"]
+                except (ValueError, KeyError):
+                    continue
+                if operation == "hello":
+                    bridge.execute(request)
+                else:
+                    worker = {
+                        "image": images, "localPreview": images, "localScan": local,
+                    }.get(operation, session)
+                    worker.submit(bridge.execute, request)
+        finally:
+            bridge.closed.set()
+            session.shutdown(wait=False, cancel_futures=True)
+            images.shutdown(wait=False, cancel_futures=True)
+            local.shutdown(wait=False, cancel_futures=True)
+
+
+if __name__ == "__main__":
+    main()
