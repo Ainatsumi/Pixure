@@ -2,6 +2,12 @@
 
 Pixure 的独立 Windows 客户端，支持 Pixiv 在线浏览和本地图库。
 
+## Windows 测试版
+
+从 [GitHub Releases](https://github.com/Ainatsumi/Pixure/releases) 下载 Windows x64 ZIP 并完整解压，在解压目录运行 `pixure.exe`。运行需要本机安装 Microsoft Edge、Python 3.10 或更新版本，以及 Pillow。可在解压目录运行 `python -m pip install -r requirements.txt` 安装 Pillow。
+
+各版本的功能变更和验证记录见[更新报告](CHANGELOG.md)。
+
 ## 运行与构建
 
 需要 Flutter 3.50.3、Visual Studio 的「使用 C++ 的桌面开发」工作负载、Python 3.10 或更新版本、Pillow，以及 Microsoft Edge。
@@ -37,6 +43,7 @@ flutter build windows --release
 - `lib/` 是 Flutter 界面和 Dart 客户端。进程间通信使用标准输入输出。
 - `bridge/` 包含桥接和 Pixiv、本地图片扫描所需的 Python 核心，Windows 构建会随应用打包这部分源码。运行需要本机 Python 和 Pillow。
 - [PROGRESS.md](PROGRESS.md) 记录已验证的流程，[PIXIV_GOALS.md](PIXIV_GOALS.md) 记录 Pixiv 迭代目标，[TODO.md](TODO.md) 记录旧版待移植功能。
+- 每次更新递增 `pubspec.yaml` 的版本号和构建号，并在 [CHANGELOG.md](CHANGELOG.md) 记录用户可见变更、验证结果和已知限制。发布时以该版本的报告作为 GitHub Release 说明。
 
 ```powershell
 flutter analyze
