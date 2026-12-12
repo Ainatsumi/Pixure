@@ -196,10 +196,13 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      Future<void> openAccount(String label) async {
-        await tester.tap(find.text('已登录 Pixiv'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.widgetWithText(MenuItemButton, label));
+      Future<void> openPersonal(String label) async {
+        final entry = find.descendant(
+          of: find.byKey(const ValueKey('pixiv-personal-navigation')),
+          matching: find.text(label),
+        );
+        expect(entry.hitTestable(), findsOneWidget);
+        await tester.tap(entry);
         await tester.pumpAndSettle();
       }
 
@@ -212,7 +215,7 @@ void main() {
           )
           .position;
 
-      await openAccount('我的收藏');
+      await openPersonal('我的收藏');
       expect(source.personalRequests.single, (
         PixivFeedKind.bookmarks,
         PixivVisibility.public,
@@ -265,7 +268,7 @@ void main() {
       ));
       expect(position().pixels, closeTo(failedOffset, 1));
 
-      await openAccount('我的关注');
+      await openPersonal('我的关注');
       expect(source.personalRequests.last, (
         PixivFeedKind.following,
         PixivVisibility.public,
@@ -281,7 +284,7 @@ void main() {
       expect(find.byKey(const ValueKey('artist-1')), findsOneWidget);
       expect(source.personalRequests, hasLength(5));
 
-      await openAccount('我的收藏');
+      await openPersonal('我的收藏');
       expect(position().pixels, closeTo(failedOffset, 1));
       owner = '867';
       await tester.tap(find.byTooltip('刷新'));

@@ -928,6 +928,23 @@ class _GalleryHomeState extends State<GalleryHome> {
     );
   }
 
+  Widget _personalNavigation() => SegmentedButton<PixivFeedKind>(
+    key: const ValueKey('pixiv-personal-navigation'),
+    segments: const [
+      ButtonSegment(value: PixivFeedKind.bookmarks, label: Text('我的收藏')),
+      ButtonSegment(value: PixivFeedKind.following, label: Text('我的关注')),
+    ],
+    selected: _isPersonal ? {_feed.kind} : const {},
+    emptySelectionAllowed: true,
+    showSelectedIcon: false,
+    style: const ButtonStyle(visualDensity: VisualDensity.compact),
+    onSelectionChanged: _loggingIn
+        ? null
+        : (value) {
+            if (value.isNotEmpty) _showPersonal(value.single);
+          },
+  );
+
   Future<void> _copyEntry(GalleryEntry work) async {
     final local = work is LocalImage;
     try {
@@ -1188,20 +1205,6 @@ class _GalleryHomeState extends State<GalleryHome> {
                   onPressed: () => _showFeed(_browseFeed),
                   child: const Text('返回浏览'),
                 ),
-                SegmentedButton<PixivVisibility>(
-                  segments: [
-                    for (final scope in PixivVisibility.values)
-                      ButtonSegment(value: scope, label: Text(scope.label)),
-                  ],
-                  selected: {_feed.visibility},
-                  showSelectedIcon: false,
-                  style: const ButtonStyle(
-                    visualDensity: VisualDensity.compact,
-                  ),
-                  onSelectionChanged: _loggingIn
-                      ? null
-                      : (value) => _showPersonal(_feed.kind, value.single),
-                ),
               ] else if (!_related) ...[
                 if (_feed == _ranking)
                   SegmentedButton<PixivFeedKind>(
@@ -1240,6 +1243,27 @@ class _GalleryHomeState extends State<GalleryHome> {
                           : '返回日榜',
                     ),
                   ),
+              ],
+              if (!_isLocal && !_related) ...[
+                const SizedBox(width: 8),
+                _personalNavigation(),
+              ],
+              if (_isPersonal) ...[
+                const SizedBox(width: 8),
+                SegmentedButton<PixivVisibility>(
+                  segments: [
+                    for (final scope in PixivVisibility.values)
+                      ButtonSegment(value: scope, label: Text(scope.label)),
+                  ],
+                  selected: {_feed.visibility},
+                  showSelectedIcon: false,
+                  style: const ButtonStyle(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onSelectionChanged: _loggingIn
+                      ? null
+                      : (value) => _showPersonal(_feed.kind, value.single),
+                ),
               ],
               if (entries.isNotEmpty && failure != null) ...[
                 Flexible(
