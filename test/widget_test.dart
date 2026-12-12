@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/gestures.dart';
@@ -30,6 +31,8 @@ class _FixtureSource implements PixivSource, LocalLibrary {
   final artworkRequests = <String>[];
   String? downloadedId;
   String? downloadedDirectory;
+  final downloadPages = <int?>[];
+  Completer<String>? downloadAttempt;
   var loginChecks = 0;
   var loginAttempts = 0;
   var loginState = PixivLoginStatus.signedOut;
@@ -112,12 +115,21 @@ class _FixtureSource implements PixivSource, LocalLibrary {
   Future<String> download(
     PixivWork value, {
     String? directory,
+    int? pageIndex,
     required DownloadProgress onProgress,
   }) async {
     downloadedId = value.id;
     downloadedDirectory = directory;
-    onProgress('正在下载 3/3');
-    return File('downloads/${value.id}').absolute.path;
+    downloadPages.add(pageIndex);
+    final folder = File('downloads/${value.id}').absolute.path;
+    final total = pageIndex == null ? value.pageCount : 1;
+    final attempt = downloadAttempt;
+    onProgress((
+      done: attempt == null ? total : 0,
+      total: total,
+      folder: folder,
+    ));
+    return attempt == null ? folder : await attempt.future;
   }
 }
 
@@ -233,9 +245,12 @@ void main() {
 
     await tester.tap(find.text('下载原图'));
     await tester.pumpAndSettle();
+    await tester.tap(find.text('下载全部'));
+    await tester.pumpAndSettle();
     expect(source.downloadedId, work.id);
     expect(source.downloadedDirectory, destination);
-    expect(find.textContaining('原图已保存到'), findsOneWidget);
+    expect(source.downloadPages, [null]);
+    expect(find.textContaining('原图已保存'), findsOneWidget);
   });
 
   testWidgets('Local folder preview, clipboard and independent layouts', (
@@ -571,6 +586,63 @@ void main() {
       expect(position().pixels, closeTo(weeklyOffset, 1));
       expect(source.loginChecks, 1);
       expect(source.feedRequests, hasLength(6));
+    },
+  );
+
+  testWidgets(
+    'Thumbnail selection and a retryable download stay independent of browsing',
+    (tester) async {
+      tester.view.physicalSize = const Size(1240, 750);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final source = _FixtureSource()..downloadAttempt = Completer<String>();
+      await tester.pumpWidget(
+        PixureApp(
+          source: source,
+          localLibrary: source,
+          layouts: GalleryLayouts(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final field = find.byType(TextField);
+      await tester.enterText(field, work.id);
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byTooltip('跳到第 3 页'),
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('3 / 3'), findsOneWidget);
+      await tester.tap(find.text('下载原图'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('下载当前页'));
+      await tester.pumpAndSettle();
+      expect(source.downloadPages, [2]);
+      expect(find.textContaining('正在下载'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('上一页'));
+      await tester.pumpAndSettle();
+      expect(find.text('2 / 3'), findsOneWidget);
+      await tester.tap(find.byTooltip('返回图库'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('周榜'));
+      await tester.pumpAndSettle();
+      expect(source.feedRequests.last, (PixivFeedKind.weekly, '', 1));
+      expect(find.textContaining('正在下载'), findsOneWidget);
+
+      source.downloadAttempt!.completeError(const PixivException('连接中断'));
+      await tester.pumpAndSettle();
+      expect(find.text('连接中断'), findsOneWidget);
+      source.downloadAttempt = null;
+      await tester.tap(find.text('重试下载'));
+      await tester.pumpAndSettle();
+      expect(source.downloadPages, [2, 2]);
+      expect(find.textContaining('原图已保存'), findsOneWidget);
+      expect(find.textContaining('1/1 页'), findsOneWidget);
+      expect(find.text('Pixiv 周榜'), findsOneWidget);
     },
   );
 }

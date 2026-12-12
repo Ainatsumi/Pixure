@@ -1,4 +1,4 @@
-import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -9,14 +9,15 @@ import 'pixiv_source.dart';
 typedef ArtworkViewContent = ({
   PixivWork? details,
   List<GalleryPicture> pictures,
+  List<GalleryPicture> thumbnails,
 });
 
 class ArtworkViewer extends StatefulWidget {
   const ArtworkViewer({
     required this.work,
     required this.loadPages,
-    required this.action,
-    this.downloadProgress,
+    required this.buildAction,
+    required this.status,
     this.onReauthenticate,
     this.onDiscover,
     super.key,
@@ -24,8 +25,8 @@ class ArtworkViewer extends StatefulWidget {
 
   final GalleryEntry work;
   final Future<ArtworkViewContent> Function() loadPages;
-  final Widget action;
-  final ValueListenable<String?>? downloadProgress;
+  final Widget Function(int page, int count) buildAction;
+  final Widget status;
   final Future<bool> Function()? onReauthenticate;
   final ValueChanged<PixivDiscovery>? onDiscover;
 
@@ -34,7 +35,9 @@ class ArtworkViewer extends StatefulWidget {
 }
 
 class _ArtworkViewerState extends State<ArtworkViewer> {
+  static const _thumbnailExtent = 68.0;
   final _controller = PageController();
+  final _thumbnails = ScrollController();
   late Future<ArtworkViewContent> _pages;
   var _page = 0;
   var _reauthenticating = false;
@@ -48,6 +51,7 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
   @override
   void dispose() {
     _controller.dispose();
+    _thumbnails.dispose();
     super.dispose();
   }
 
@@ -56,6 +60,107 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
     if (_controller.hasClients && next >= 0 && next < count) {
       _controller.jumpToPage(next);
     }
+  }
+
+  void _pageChanged(int page) {
+    setState(() => _page = page);
+    if (!_thumbnails.hasClients) return;
+    final position = _thumbnails.position;
+    final left = page * _thumbnailExtent;
+    final right = left + _thumbnailExtent;
+    if (left < position.pixels ||
+        right > position.pixels + position.viewportDimension) {
+      _thumbnails.jumpTo(
+        (left - (position.viewportDimension - _thumbnailExtent) / 2).clamp(
+          0.0,
+          position.maxScrollExtent,
+        ),
+      );
+    }
+  }
+
+  Widget _thumbnailStrip(List<GalleryPicture> pictures) {
+    final theme = Theme.of(context);
+    final behavior = ScrollConfiguration.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 4, 20, 2),
+      child: Center(
+        child: SizedBox(
+          height: 62,
+          width: _thumbnailExtent * pictures.length,
+          child: Scrollbar(
+            controller: _thumbnails,
+            child: ScrollConfiguration(
+              behavior: behavior.copyWith(
+                dragDevices: {...behavior.dragDevices, PointerDeviceKind.mouse},
+              ),
+              child: ListView.builder(
+                controller: _thumbnails,
+                scrollDirection: Axis.horizontal,
+                itemExtent: _thumbnailExtent,
+                itemCount: pictures.length,
+                itemBuilder: (context, index) {
+                  final selected = index == _page;
+                  return Padding(
+                    padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+                    child: Semantics(
+                      selected: selected,
+                      child: Tooltip(
+                        message: '跳到第 ${index + 1} 页',
+                        child: Material(
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(8),
+                            side: BorderSide(
+                              color: selected
+                                  ? theme.colorScheme.primary
+                                  : theme.colorScheme.outlineVariant,
+                              width: selected ? 2 : 1,
+                            ),
+                          ),
+                          clipBehavior: Clip.antiAlias,
+                          child: InkWell(
+                            onTap: () => _controller.jumpToPage(index),
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                Padding(
+                                  padding: const EdgeInsets.all(2),
+                                  child: GalleryImage(
+                                    picture: pictures[index],
+                                    fit: BoxFit.cover,
+                                    decodeWidth: 132,
+                                  ),
+                                ),
+                                Align(
+                                  alignment: Alignment.bottomRight,
+                                  child: Container(
+                                    color: Colors.black54,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 5,
+                                    ),
+                                    child: Text(
+                                      '${index + 1}',
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 11,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   Future<void> _loginAndRetry() async {
@@ -156,7 +261,7 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
                             ),
                           ),
                           const SizedBox(width: 16),
-                          widget.action,
+                          widget.buildAction(_page, pages.length),
                         ],
                       ),
                     ),
@@ -174,8 +279,7 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
                           ? PageView.builder(
                               controller: _controller,
                               physics: const NeverScrollableScrollPhysics(),
-                              onPageChanged: (page) =>
-                                  setState(() => _page = page),
+                              onPageChanged: _pageChanged,
                               itemCount: pages.length,
                               itemBuilder: (context, index) => Padding(
                                 padding: const EdgeInsets.fromLTRB(
@@ -206,8 +310,11 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
                                   : const CircularProgressIndicator(),
                             ),
                     ),
+                    if (snapshot.data case final content?
+                        when content.thumbnails.length > 1)
+                      _thumbnailStrip(content.thumbnails),
                     if (pages.isNotEmpty &&
-                        (pages.length > 1 || widget.downloadProgress != null))
+                        (pages.length > 1 || widget.work is PixivWork))
                       Padding(
                         padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
                         child: Row(
@@ -237,16 +344,7 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
                           ],
                         ),
                       ),
-                    if (widget.downloadProgress case final progressNotifier?)
-                      ValueListenableBuilder<String?>(
-                        valueListenable: progressNotifier,
-                        builder: (context, progress, _) => progress == null
-                            ? const SizedBox.shrink()
-                            : Padding(
-                                padding: const EdgeInsets.only(bottom: 10),
-                                child: Text(progress),
-                              ),
-                      ),
+                    widget.status,
                   ],
                 ),
               ),

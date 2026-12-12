@@ -120,11 +120,16 @@ class PythonPixiv implements PixivSource, LocalLibrary {
   Future<String> download(
     PixivWork work, {
     String? directory,
+    int? pageIndex,
     required DownloadProgress onProgress,
   }) async {
     return await _request(
       'download',
-      arguments: {'work': work.id, 'directory': directory},
+      arguments: {
+        'work': work.id,
+        'directory': directory,
+        'pageIndex': pageIndex,
+      },
       timeout: null,
       onProgress: onProgress,
     ) as String;
@@ -248,8 +253,12 @@ class PythonPixiv implements PixivSource, LocalLibrary {
     final id = message['id'];
     final pending = _pending[id];
     if (pending == null) return;
-    if (message['progress'] case final String progress) {
-      pending.progress?.call(progress);
+    if (message['progress'] is String) {
+      pending.progress?.call((
+        done: message['done'] as int? ?? 0,
+        total: message['total'] as int? ?? 0,
+        folder: message['folder'] as String?,
+      ));
       return;
     }
     _pending.remove(id);

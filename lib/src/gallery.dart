@@ -54,8 +54,20 @@ class _PixivFeed {
   var more = false;
 }
 
+typedef _DownloadRequest = ({
+  PixivWork work,
+  String? directory,
+  int? pageIndex,
+});
+typedef _DownloadTask = ({
+  _DownloadRequest request,
+  PixivDownloadProgress progress,
+  String? savedFolder,
+  Object? error,
+});
+
 class _GallerySession extends ChangeNotifier {
-  final progress = ValueNotifier<String?>(null);
+  final download = ValueNotifier<_DownloadTask?>(null);
   String? directory;
   PixivLoginStatus? loginStatus;
   var loginCheckId = 0;
@@ -69,14 +81,14 @@ class _GallerySession extends ChangeNotifier {
     notifyListeners();
   }
 
-  void setProgress(String? value) {
-    if (!_disposed) progress.value = value;
+  void setDownload(_DownloadTask? task) {
+    if (!_disposed) download.value = task;
   }
 
   @override
   void dispose() {
     _disposed = true;
-    progress.dispose();
+    download.dispose();
     super.dispose();
   }
 }
@@ -105,8 +117,12 @@ class _GalleryHomeState extends State<GalleryHome> {
   MaterialPageRoute<void>? _viewerRoute;
 
   bool get _related => widget._discovery != null;
-  ValueNotifier<String?> get _progress => _session.progress;
-  bool get _busy => _session.loggingIn || _progress.value != null;
+  bool get _loggingIn => _session.loggingIn;
+  bool get _canDownload =>
+      !_loggingIn && !_isDownloading(_session.download.value);
+
+  bool _isDownloading(_DownloadTask? task) =>
+      task != null && task.savedFolder == null && task.error == null;
   String get _loginLabel {
     if (_session.loggingIn) return '等待登录';
     if (_session.loginRequired &&
@@ -226,7 +242,7 @@ class _GalleryHomeState extends State<GalleryHome> {
   }
 
   Future<void> _load(_PixivFeed feed, {int page = 1}) async {
-    if (_busy || feed.loading) return;
+    if (_loggingIn || feed.loading) return;
     setState(() {
       feed.loading = true;
       feed.failure = null;
@@ -286,7 +302,7 @@ class _GalleryHomeState extends State<GalleryHome> {
 
   Future<void> _retryFeed(_PixivFeed feed) async {
     final failure = feed.failure;
-    if (failure == null || feed.loading || _busy) return;
+    if (failure == null || feed.loading || _loggingIn) return;
     if (_needsLogin(failure.error) && !await _openLogin()) return;
     if (mounted && feed.failure == failure) {
       await _load(feed, page: failure.page);
@@ -321,7 +337,7 @@ class _GalleryHomeState extends State<GalleryHome> {
   }
 
   Future<void> _openArtwork(String input) async {
-    if (_busy || _isLocal || _viewerRoute != null) return;
+    if (_loggingIn || _isLocal || _viewerRoute != null) return;
     final lookup = Object();
     final feed = _feed;
     setState(() => _artworkLookup = lookup);
@@ -361,21 +377,11 @@ class _GalleryHomeState extends State<GalleryHome> {
     }
   }
 
-  void _notice(String text, {String? folder, SnackBarAction? action}) {
+  void _notice(String text, {SnackBarAction? action}) {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text(text),
-          action: folder == null
-              ? action
-              : SnackBarAction(
-                  label: '打开文件夹',
-                  onPressed: () => unawaited(_reveal(folder)),
-                ),
-        ),
-      );
+      ..showSnackBar(SnackBar(content: Text(text), action: action));
   }
 
   Future<void> _reveal(String folder) async {
@@ -408,7 +414,7 @@ class _GalleryHomeState extends State<GalleryHome> {
   }
 
   Future<bool> _openLogin() async {
-    if (_busy) return false;
+    if (_loggingIn) return false;
     _session.update(() {
       _session.loginCheckId++;
       _session.loggingIn = true;
@@ -447,46 +453,149 @@ class _GalleryHomeState extends State<GalleryHome> {
     }
   }
 
-  Future<void> _download(PixivWork work) async {
-    if (_busy) return;
-    _session.update(() => _session.setProgress('正在准备原图…'));
+  Future<void> _download(PixivWork work, {int? pageIndex}) => _runDownload((
+    work: work,
+    directory: _session.directory,
+    pageIndex: pageIndex,
+  ));
+
+  Future<void> _runDownload(_DownloadRequest request) async {
+    if (!_canDownload) return;
+    PixivDownloadProgress latest = (
+      done: 0,
+      total: request.pageIndex == null ? 0 : 1,
+      folder: null,
+    );
+    void update({String? savedFolder, Object? error}) => _session.setDownload((
+      request: request,
+      progress: latest,
+      savedFolder: savedFolder,
+      error: error,
+    ));
+    update();
     try {
       final location = await widget.source.download(
-        work,
-        directory: _session.directory,
-        onProgress: _session.setProgress,
+        request.work,
+        directory: request.directory,
+        pageIndex: request.pageIndex,
+        onProgress: (progress) {
+          latest = progress;
+          update();
+        },
       );
-      _notice('原图已保存到 $location', folder: location);
+      update(savedFolder: location);
     } catch (error) {
       if (error is PixivException && error.requiresLogin) {
         _requireLogin();
-        _notice(
-          'Pixiv 要求登录。重新登录后可在当前作品重试下载。',
-          action: SnackBarAction(
-            label: '重新登录',
-            onPressed: () => _recoverDownload(work),
-          ),
-        );
-      } else {
-        _notice(error.toString());
       }
-    } finally {
-      _session.update(() => _session.setProgress(null));
+      update(error: error);
     }
   }
 
-  Future<void> _recoverDownload(PixivWork work) async {
-    if (!await _openLogin() || !mounted) return;
-    final route = _viewerRoute;
-    final showing = route?.settings.arguments;
-    if (route?.isCurrent == true &&
-        showing is PixivWork &&
-        showing.id == work.id) {
-      return;
+  Future<void> _retryDownload(_DownloadTask task) async {
+    if (!_canDownload || _session.download.value != task) return;
+    if (_needsLogin(task.error!) && !await _openLogin()) return;
+    if (mounted && _session.download.value == task) {
+      await _runDownload(task.request);
     }
-    _switchSource(GallerySource.pixiv);
-    _open(work);
   }
+
+  Widget _downloadStatus() => ListenableBuilder(
+    listenable: Listenable.merge([_session, _session.download]),
+    builder: (context, _) {
+      final task = _session.download.value;
+      if (task == null) return const SizedBox.shrink();
+      final running = _isDownloading(task);
+      final error = task.error;
+      final progress = task.progress;
+      final folder = task.savedFolder ?? progress.folder;
+      final page = task.request.pageIndex;
+      final scope = page == null ? '全部' : '第 ${page + 1} 页';
+      final count = progress.total > 0
+          ? ' · ${progress.done}/${progress.total} 页'
+          : '';
+      final status = running
+          ? '正在下载'
+          : error == null
+          ? '原图已保存'
+          : '下载失败';
+      final theme = Theme.of(context);
+      return Material(
+        color: theme.colorScheme.surfaceContainer,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(24, 8, 16, 9),
+          child: Row(
+            children: [
+              Icon(
+                error == null
+                    ? Icons.download_rounded
+                    : Icons.error_outline_rounded,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '$status · ${task.request.work.title} · $scope$count',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    if (error != null)
+                      Tooltip(
+                        message: error.toString(),
+                        child: Text(
+                          error.toString(),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: theme.colorScheme.error),
+                        ),
+                      ),
+                    if (folder != null)
+                      Tooltip(
+                        message: folder,
+                        child: Text(
+                          folder,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall,
+                        ),
+                      ),
+                    if (running) ...[
+                      const SizedBox(height: 4),
+                      LinearProgressIndicator(
+                        value: progress.total == 0
+                            ? null
+                            : progress.done / progress.total,
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              if (error != null)
+                TextButton(
+                  onPressed: _canDownload ? () => _retryDownload(task) : null,
+                  child: Text(_needsLogin(error) ? '登录后重试下载' : '重试下载'),
+                ),
+              if (folder != null &&
+                  !running &&
+                  (error == null || progress.done > 0))
+                TextButton(
+                  onPressed: () => _reveal(folder),
+                  child: const Text('打开文件夹'),
+                ),
+              if (!running)
+                IconButton(
+                  onPressed: () => _session.setDownload(null),
+                  tooltip: '关闭下载状态',
+                  icon: const Icon(Icons.close_rounded),
+                ),
+            ],
+          ),
+        ),
+      );
+    },
+  );
 
   Future<void> _editDirectory() async {
     try {
@@ -521,15 +630,17 @@ class _GalleryHomeState extends State<GalleryHome> {
         key: (entry.path, entry.revision, maxEdge),
         load: () => widget.localLibrary.localPreview(entry, maxEdge),
       ),
-      PixivWork() => (
-        key: entry.cover,
-        load: () => widget.source.image(entry.cover),
+      PixivWork() => _remotePicture(
+        maxEdge <= 480 ? entry.thumbnail : entry.cover,
       ),
       _ => throw ArgumentError.value(entry),
     };
   }
 
-  Widget _entryAction(GalleryEntry entry) {
+  GalleryPicture _remotePicture(PixivImageRef image) =>
+      (key: image, load: () => widget.source.image(image));
+
+  Widget _entryAction(GalleryEntry entry, {int? pageIndex, int pageCount = 1}) {
     if (entry is LocalImage) {
       return FilledButton.icon(
         onPressed: () => _copyEntry(entry),
@@ -538,15 +649,51 @@ class _GalleryHomeState extends State<GalleryHome> {
       );
     }
     final work = entry as PixivWork;
-    return ValueListenableBuilder<String?>(
-      valueListenable: _progress,
-      builder: (context, progress, _) => FilledButton.icon(
-        onPressed: progress == null && !_session.loggingIn
-            ? () => _download(work)
-            : null,
-        icon: const Icon(Icons.download_rounded),
-        label: const Text('下载原图'),
-      ),
+    return ListenableBuilder(
+      listenable: Listenable.merge([_session, _session.download]),
+      builder: (context, _) {
+        if (pageIndex == null || pageCount == 1) {
+          return FilledButton.icon(
+            onPressed: _canDownload ? () => _download(work) : null,
+            icon: const Icon(Icons.download_rounded),
+            label: const Text('下载原图'),
+          );
+        }
+        return MenuAnchor(
+          menuChildren: [
+            MenuItemButton(
+              onPressed: _canDownload
+                  ? () => _download(work, pageIndex: pageIndex)
+                  : null,
+              child: const Text('下载当前页'),
+            ),
+            MenuItemButton(
+              onPressed: _canDownload ? () => _download(work) : null,
+              child: const Text('下载全部'),
+            ),
+          ],
+          builder: (context, controller, _) => FilledButton.icon(
+            onPressed: !_canDownload || pageCount == 0
+                ? null
+                : () {
+                    if (controller.isOpen) {
+                      controller.close();
+                    } else {
+                      controller.open();
+                    }
+                  },
+            icon: const Icon(Icons.download_rounded),
+            label: const Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text('下载原图'),
+                SizedBox(width: 4),
+                Icon(Icons.arrow_drop_down_rounded),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -566,6 +713,9 @@ class _GalleryHomeState extends State<GalleryHome> {
                 pictures: artwork.pages
                     .map((page) => _picture(page, 2400))
                     .toList(),
+                thumbnails: artwork.pages
+                    .map((page) => _picture(page, 160))
+                    .toList(),
               );
             } catch (error) {
               if (mounted && error is PixivException && error.requiresLogin) {
@@ -574,10 +724,15 @@ class _GalleryHomeState extends State<GalleryHome> {
               rethrow;
             }
           }
-          return (details: null, pictures: [_picture(work, 2400)]);
+          return (
+            details: null,
+            pictures: [_picture(work, 2400)],
+            thumbnails: <GalleryPicture>[],
+          );
         },
-        action: _entryAction(work),
-        downloadProgress: work is PixivWork ? _progress : null,
+        buildAction: (page, count) =>
+            _entryAction(work, pageIndex: page, pageCount: count),
+        status: _downloadStatus(),
         onReauthenticate: work is PixivWork ? _openLogin : null,
         onDiscover: work is PixivWork ? _browseRelated : null,
       ),
@@ -591,7 +746,7 @@ class _GalleryHomeState extends State<GalleryHome> {
   }
 
   void _browseRelated(PixivDiscovery target) {
-    if (_busy) {
+    if (_loggingIn) {
       _notice('当前操作完成后可继续浏览。');
       return;
     }
@@ -641,7 +796,7 @@ class _GalleryHomeState extends State<GalleryHome> {
         if (work is PixivWork)
           PopupMenuItem(
             value: 'download',
-            enabled: !_busy,
+            enabled: _canDownload,
             child: const Text('下载原图'),
           ),
         PopupMenuItem(
@@ -715,6 +870,7 @@ class _GalleryHomeState extends State<GalleryHome> {
                     },
                   ),
                 ),
+                _downloadStatus(),
               ],
             ),
           ),
@@ -767,7 +923,7 @@ class _GalleryHomeState extends State<GalleryHome> {
                           child: TextField(
                             controller: _search,
                             focusNode: _searchFocus,
-                            enabled: !_busy,
+                            enabled: !_loggingIn,
                             onSubmitted: _submitSearch,
                             decoration: InputDecoration(
                               hintText: '搜索 Pixiv，或输入作品链接 / ID',
@@ -807,13 +963,13 @@ class _GalleryHomeState extends State<GalleryHome> {
             ),
             if (!_isLocal) ...[
               IconButton(
-                onPressed: _busy ? null : _editDirectory,
+                onPressed: _loggingIn ? null : _editDirectory,
                 tooltip: '原图保存位置',
                 icon: const Icon(Icons.settings_outlined),
               ),
               const SizedBox(width: 9),
               OutlinedButton.icon(
-                onPressed: _busy || _feed.loading || _artworkLookup != null
+                onPressed: _loggingIn || _feed.loading || _artworkLookup != null
                     ? null
                     : _openLogin,
                 icon: const Icon(Icons.person_outline_rounded),
@@ -887,7 +1043,7 @@ class _GalleryHomeState extends State<GalleryHome> {
                       visualDensity: VisualDensity.compact,
                     ),
                     selected: {_ranking.kind},
-                    onSelectionChanged: _busy
+                    onSelectionChanged: _loggingIn
                         ? null
                         : (value) => _showRanking(
                             value.single == PixivFeedKind.weekly
@@ -927,7 +1083,7 @@ class _GalleryHomeState extends State<GalleryHome> {
                 onPressed:
                     (_isLocal
                         ? _localLoading || localRoot == null
-                        : _busy || _feed.loading)
+                        : _loggingIn || _feed.loading)
                     ? null
                     : _refresh,
                 icon: !_isLocal && _feed.loading
@@ -941,17 +1097,10 @@ class _GalleryHomeState extends State<GalleryHome> {
           ),
         ),
         Expanded(child: _galleryViews()),
-        if (!_isLocal && (_session.loggingIn || _progress.value != null))
-          ValueListenableBuilder<String?>(
-            valueListenable: _progress,
-            builder: (context, progress, _) => Padding(
-              padding: const EdgeInsets.fromLTRB(24, 8, 24, 10),
-              child: Text(
-                progress ?? '等待 Edge 完成登录',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
+        if (!_isLocal && _loggingIn)
+          const Padding(
+            padding: EdgeInsets.fromLTRB(24, 8, 24, 10),
+            child: Text('等待 Edge 完成登录'),
           ),
       ],
     );
@@ -1029,7 +1178,8 @@ class _GalleryHomeState extends State<GalleryHome> {
                     padding: const EdgeInsets.only(bottom: 22),
                     child: Center(
                       child: OutlinedButton(
-                        onPressed: feed.loading || _busy || feed.failure != null
+                        onPressed:
+                            feed.loading || _loggingIn || feed.failure != null
                             ? null
                             : () => _load(feed, page: feed.page + 1),
                         child: Text(feed.loading ? '加载中…' : '加载更多'),
@@ -1046,7 +1196,7 @@ class _GalleryHomeState extends State<GalleryHome> {
 
   Widget _feedRetryButton(_PixivFeed feed, Object error, int page) {
     return TextButton(
-      onPressed: _busy ? null : () => _retryFeed(feed),
+      onPressed: _loggingIn ? null : () => _retryFeed(feed),
       child: Text(
         _needsLogin(error)
             ? '重新登录'
@@ -1093,7 +1243,9 @@ class _GalleryHomeState extends State<GalleryHome> {
             TextButton(onPressed: _refresh, child: const Text('重试'))
           else if (feed != null && feed.more)
             OutlinedButton(
-              onPressed: _busy ? null : () => _load(feed, page: feed.page + 1),
+              onPressed: _loggingIn
+                  ? null
+                  : () => _load(feed, page: feed.page + 1),
               child: const Text('加载更多'),
             ),
         ],

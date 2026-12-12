@@ -14,6 +14,7 @@ class PixivWork extends GalleryEntry {
     required this.cover,
     this.authorId = '',
     this.tags = const [],
+    this.thumbnailUrl = '',
   });
 
   factory PixivWork.fromJson(Json json) {
@@ -24,6 +25,7 @@ class PixivWork extends GalleryEntry {
       author: json['author'] as String,
       authorId: json['authorId'] as String? ?? '',
       tags: (json['tags'] as List?)?.cast<String>() ?? const [],
+      thumbnailUrl: json['thumbnail'] as String? ?? '',
       width: json['width'] as int,
       height: json['height'] as int,
       pageCount: json['pageCount'] as int,
@@ -50,6 +52,10 @@ class PixivWork extends GalleryEntry {
   @override
   final int pageCount;
   final PixivImageRef cover;
+  final String thumbnailUrl;
+
+  PixivImageRef get thumbnail =>
+      thumbnailUrl.isEmpty ? cover : (url: thumbnailUrl, fallback: cover.url);
 
   String get url => 'https://www.pixiv.net/artworks/$id';
 }
@@ -57,7 +63,8 @@ class PixivWork extends GalleryEntry {
 typedef PixivBatch = ({List<PixivWork> works, bool more});
 typedef PixivArtwork = ({PixivWork work, List<PixivWork> pages});
 typedef PixivDiscovery = ({PixivFeedKind kind, String query, String title});
-typedef DownloadProgress = void Function(String message);
+typedef PixivDownloadProgress = ({int done, int total, String? folder});
+typedef DownloadProgress = void Function(PixivDownloadProgress progress);
 
 enum PixivFeedKind { daily, weekly, search, author, tag }
 
@@ -88,6 +95,7 @@ abstract interface class PixivSource {
   Future<String> download(
     PixivWork work, {
     String? directory,
+    int? pageIndex,
     required DownloadProgress onProgress,
   });
   void close();

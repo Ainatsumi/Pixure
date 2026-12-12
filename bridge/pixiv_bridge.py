@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from image_organizer.config import default_home
 from image_organizer.core.library import scan_folder
-from image_organizer.core.pixiv import PixivLoginRequired, _ID, artwork_id, download_work
+from image_organizer.core.pixiv import PixivLoginRequired, _ID, artwork_id
 from image_organizer.core.pixiv_gallery import PixivGallery, PixivItem, _image_url
 
 
@@ -38,6 +38,7 @@ def serialize(item: PixivItem) -> dict:
         "height": item.height or 0,
         "pageCount": item.page_count,
         "cover": {"url": item.image_url, "fallback": item.fallback_url},
+        "thumbnail": item.thumbnail_url,
     }
 
 
@@ -144,14 +145,17 @@ class Bridge:
             destination = Path(request.get("directory") or self.home / "pixiv").expanduser()
             if not destination.is_absolute():
                 raise ValueError("请选择原图的绝对保存路径。")
+            work = artwork_id(request["work"])
+            page_index = request.get("pageIndex")
+            if page_index is not None and (type(page_index) is not int or page_index < 0):
+                raise ValueError("无效的 Pixiv 作品页码。")
 
             def progress(done, total, message):
-                self.send({"id": request["id"], "progress": message, "done": done, "total": total})
+                self.send({"id": request["id"], "progress": message, "done": done, "total": total,
+                           "folder": str(destination / work)})
 
-            # Session operations are serialized by the worker. Closing stdin
-            # cancels an active download through the core's staging cleanup.
-            path = download_work(
-                request["work"], destination, self.gallery.profile, progress, self.closed
+            path = self.gallery.download(
+                work, destination, progress, self.closed, page_index=page_index,
             )
             return str(path)
         raise ValueError("未知的 Pixiv 桥接请求。")
@@ -193,6 +197,7 @@ def main() -> None:
     bridge = Bridge()
     with (
         ThreadPoolExecutor(max_workers=1) as session,
+        ThreadPoolExecutor(max_workers=1) as downloads,
         ThreadPoolExecutor(max_workers=4) as images,
         ThreadPoolExecutor(max_workers=1) as local,
     ):
@@ -210,11 +215,13 @@ def main() -> None:
                 else:
                     worker = {
                         "image": images, "localPreview": images, "localScan": local,
+                        "download": downloads,
                     }.get(operation, session)
                     worker.submit(bridge.execute, request)
         finally:
             bridge.closed.set()
             session.shutdown(wait=False, cancel_futures=True)
+            downloads.shutdown(wait=False, cancel_futures=True)
             images.shutdown(wait=False, cancel_futures=True)
             local.shutdown(wait=False, cancel_futures=True)
 

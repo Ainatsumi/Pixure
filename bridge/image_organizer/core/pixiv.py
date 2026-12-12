@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from http.client import HTTPException
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import tempfile
@@ -138,6 +139,7 @@ class _Page:
     width: int
     height: int
     preview: str = ""
+    thumbnail: str = ""
 
 
 @dataclass(frozen=True)
@@ -222,6 +224,7 @@ def _read_artwork(profile: Path, work: str, cancel) -> _Artwork:
                         tags: (detail.body.tags?.tags ?? []).map(item => item.tag),
                         pages: listed.body.map(page => ({{
                             url: page.urls?.original, preview: page.urls?.regular,
+                            thumbnail: page.urls?.small ?? page.urls?.thumb_mini,
                             width: page.width, height: page.height
                         }}))
                     }};
@@ -275,7 +278,8 @@ def _original_page(page: dict, work: str, index: int) -> _Page:
         or min(width, height) < 1
     ):
         raise OSError(f"Pixiv 第 {index + 1} 页缺少有效的原图信息。")
-    return _Page(url.geturl(), filename, width, height, page.get("preview") or "")
+    return _Page(url.geturl(), filename, width, height,
+                 page.get("preview") or "", page.get("thumbnail") or "")
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -298,36 +302,63 @@ def _download(page: _Page, destination: Path, cancel) -> None:
         raise OSError(f"下载 {page.filename} 时连接失败。") from error
     except HTTPException as error:
         raise OSError(f"下载 {page.filename} 时图片传输中断。") from error
+    _verify_original(destination, page)
+
+
+def _verify_original(path: Path, page: _Page) -> None:
     try:
-        with Image.open(destination) as image:
+        with Image.open(path) as image:
             if image.size != (page.width, page.height):
                 raise OSError(f"Pixiv 原图尺寸不符：{page.filename}")
             image.verify()
-        with Image.open(destination) as image:
+        with Image.open(path) as image:
             image.load()
     except Image.DecompressionBombError as error:
         raise OSError(f"Pixiv 原图超出 Pillow 的解码尺寸限制：{page.filename}") from error
 
 
-def download_work(value: str, output: Path, profile: Path, on_progress=None, cancel=None) -> Path:
+def download_work(value: str, output: Path, profile: Path, on_progress=None, cancel=None,
+                  *, page_index: int | None = None, pages: list[_Page] | None = None) -> Path:
     work = artwork_id(value)
     target = output / work
-    if target.exists():
-        raise FileExistsError(f"作品目录已存在：{target}")
     _check_cancel(cancel)
-    if on_progress:
-        on_progress(0, 0, f"正在读取 Pixiv 作品 {work}…")
-    pages = _read_pages(profile, work, cancel)
-    output.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=f".{work}-", dir=output) as temp:
-        staging = Path(temp) / work
-        staging.mkdir()
-        for index, page in enumerate(pages):
+    if pages is None:
+        if on_progress:
+            on_progress(0, 0, f"正在读取 Pixiv 作品 {work}…")
+        pages = _read_pages(profile, work, cancel)
+    if page_index is not None:
+        if not 0 <= page_index < len(pages):
+            raise ValueError("所选页已不存在，请重新打开作品后选页。")
+        pages = [pages[page_index]]
+    target.mkdir(parents=True, exist_ok=True)
+    total = len(pages)
+    with tempfile.TemporaryDirectory(prefix=".pixure-", dir=target) as temp:
+        for done, page in enumerate(pages):
             _check_cancel(cancel)
+            destination = target / page.filename
             if on_progress:
-                on_progress(index, len(pages), f"正在下载 {index + 1}/{len(pages)}")
-            _download(page, staging / page.filename, cancel)
-        _check_cancel(cancel)
-        # Windows rename fails if the destination already exists, including on concurrent imports.
-        staging.rename(target)
+                on_progress(done, total, f"正在处理 {page.filename}")
+            if not destination.exists():
+                staged = Path(temp) / page.filename
+                _download(page, staged, cancel)
+                _check_cancel(cancel)
+                try:
+                    # Publish a complete file without replacing an existing original.
+                    if os.name == "nt":
+                        staged.rename(destination)
+                    else:
+                        os.link(staged, destination)
+                except FileExistsError:
+                    _verify_existing(destination, page)
+            else:
+                _verify_existing(destination, page)
+            if on_progress:
+                on_progress(done + 1, total, f"已保存 {page.filename}")
     return target
+
+
+def _verify_existing(destination: Path, page: _Page) -> None:
+    try:
+        _verify_original(destination, page)
+    except (OSError, ValueError) as error:
+        raise FileExistsError(f"同名文件无法验证：{destination}。请选择其他保存位置。") from error

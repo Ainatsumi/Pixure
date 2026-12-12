@@ -19,7 +19,7 @@ from PIL import Image
 from .edge_session import open_login, open_tab
 from .models import ImageItem
 from .pixiv import (
-    PixivLoginRequired, _ID, _NoRedirect, _PIXIV, _read_artwork, artwork_id,
+    PixivLoginRequired, _ID, _NoRedirect, _PIXIV, _check_cancel, _read_artwork, artwork_id,
     download_work, is_login_page, login_automatically, read_login_status,
 )
 
@@ -34,6 +34,7 @@ class PixivItem(ImageItem):
     page_count: int = 1
     image_url: str = ""
     fallback_url: str = ""
+    thumbnail_url: str = ""
     page_index: int = 0
 
     @property
@@ -257,10 +258,11 @@ class PixivGallery:
             raise OSError("Pixiv 预览图片过大。")
         return data
 
-    def _artwork(self, work):
+    def _artwork(self, work, cancel=None):
         with self._session:
+            _check_cancel(cancel)
             if work not in self._metadata:
-                self._metadata[work] = _read_artwork(self.profile, work, None)
+                self._metadata[work] = _read_artwork(self.profile, work, cancel)
                 if len(self._metadata) > 64:
                     self._metadata.pop(next(iter(self._metadata)))
             return self._metadata[work]
@@ -284,10 +286,14 @@ class PixivGallery:
             url = _image_url(page.preview) or page.url
             items.append(PixivItem(
                 path=self._cache_path(url), work_id=work, title=item.name, author=item.author,
-                width=page.width, height=page.height, image_url=url, page_index=index,
+                width=page.width, height=page.height, image_url=url,
+                thumbnail_url=_image_url(page.thumbnail), page_index=index,
             ))
         return items
 
-    def download(self, item, destination):
-        with self._session:
-            return download_work(item.work_id, destination, self.profile)
+    def download(self, reference, destination, progress, cancel, *, page_index=None):
+        work = artwork_id(reference)
+        progress(0, 0, f"正在读取 Pixiv 作品 {work}…")
+        pages = self._artwork(work, cancel).pages
+        return download_work(work, destination, self.profile, progress, cancel,
+                             page_index=page_index, pages=pages)
