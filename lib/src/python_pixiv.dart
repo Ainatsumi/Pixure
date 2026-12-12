@@ -48,10 +48,14 @@ class PythonPixiv implements PixivSource, LocalLibrary {
       PixivLoginStatus.fromWire(await _request('login', timeout: null));
 
   @override
-  Future<PixivBatch> works(String query, int page) async {
+  Future<PixivBatch> works(
+    String query,
+    int page, {
+    required PixivFeedKind kind,
+  }) async {
     final result = await _request(
       'works',
-      arguments: {'query': query, 'page': page},
+      arguments: {'query': query, 'page': page, 'kind': kind.name},
     ) as Json;
     return (
       works: (result['items'] as List)
@@ -63,12 +67,25 @@ class PythonPixiv implements PixivSource, LocalLibrary {
   }
 
   @override
-  Future<List<PixivWork>> pages(PixivWork work) async {
+  Future<PixivWork> artwork(String reference) async {
+    final result =
+        await _request('artwork', arguments: {'reference': reference}) as Json;
+    return PixivWork.fromJson(result);
+  }
+
+  @override
+  Future<PixivArtwork> details(PixivWork work) async {
     final result = await _request(
-      'pages',
+      'detail',
       arguments: {'work': work.id, 'title': work.title, 'author': work.author},
-    ) as List;
-    return result.cast<Json>().map(PixivWork.fromJson).toList();
+    ) as Json;
+    return (
+      work: PixivWork.fromJson(result['work'] as Json),
+      pages: (result['pages'] as List)
+          .cast<Json>()
+          .map(PixivWork.fromJson)
+          .toList(),
+    );
   }
 
   @override

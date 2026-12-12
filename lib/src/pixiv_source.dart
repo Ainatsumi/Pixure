@@ -12,6 +12,8 @@ class PixivWork extends GalleryEntry {
     required this.height,
     required this.pageCount,
     required this.cover,
+    this.authorId = '',
+    this.tags = const [],
   });
 
   factory PixivWork.fromJson(Json json) {
@@ -20,6 +22,8 @@ class PixivWork extends GalleryEntry {
       id: json['id'] as String,
       title: json['title'] as String,
       author: json['author'] as String,
+      authorId: json['authorId'] as String? ?? '',
+      tags: (json['tags'] as List?)?.cast<String>() ?? const [],
       width: json['width'] as int,
       height: json['height'] as int,
       pageCount: json['pageCount'] as int,
@@ -35,6 +39,8 @@ class PixivWork extends GalleryEntry {
   @override
   final String title;
   final String author;
+  final String authorId;
+  final List<String> tags;
   @override
   String get subtitle => author;
   @override
@@ -49,7 +55,11 @@ class PixivWork extends GalleryEntry {
 }
 
 typedef PixivBatch = ({List<PixivWork> works, bool more});
+typedef PixivArtwork = ({PixivWork work, List<PixivWork> pages});
+typedef PixivDiscovery = ({PixivFeedKind kind, String query, String title});
 typedef DownloadProgress = void Function(String message);
+
+enum PixivFeedKind { daily, weekly, search, author, tag }
 
 enum PixivLoginStatus {
   signedIn,
@@ -67,8 +77,13 @@ abstract interface class PixivSource {
   Future<String> downloadRoot();
   Future<PixivLoginStatus> loginStatus();
   Future<PixivLoginStatus> login();
-  Future<PixivBatch> works(String query, int page);
-  Future<List<PixivWork>> pages(PixivWork work);
+  Future<PixivBatch> works(
+    String query,
+    int page, {
+    required PixivFeedKind kind,
+  });
+  Future<PixivWork> artwork(String reference);
+  Future<PixivArtwork> details(PixivWork work);
   Future<String> image(PixivImageRef image);
   Future<String> download(
     PixivWork work, {

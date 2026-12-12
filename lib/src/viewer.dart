@@ -6,6 +6,11 @@ import 'gallery_entry.dart';
 import 'gallery_image.dart';
 import 'pixiv_source.dart';
 
+typedef ArtworkViewContent = ({
+  PixivWork? details,
+  List<GalleryPicture> pictures,
+});
+
 class ArtworkViewer extends StatefulWidget {
   const ArtworkViewer({
     required this.work,
@@ -13,14 +18,16 @@ class ArtworkViewer extends StatefulWidget {
     required this.action,
     this.downloadProgress,
     this.onReauthenticate,
+    this.onDiscover,
     super.key,
   });
 
   final GalleryEntry work;
-  final Future<List<GalleryPicture>> Function() loadPages;
+  final Future<ArtworkViewContent> Function() loadPages;
   final Widget action;
   final ValueListenable<String?>? downloadProgress;
   final Future<bool> Function()? onReauthenticate;
+  final ValueChanged<PixivDiscovery>? onDiscover;
 
   @override
   State<ArtworkViewer> createState() => _ArtworkViewerState();
@@ -28,7 +35,7 @@ class ArtworkViewer extends StatefulWidget {
 
 class _ArtworkViewerState extends State<ArtworkViewer> {
   final _controller = PageController();
-  late Future<List<GalleryPicture>> _pages;
+  late Future<ArtworkViewContent> _pages;
   var _page = 0;
   var _reauthenticating = false;
 
@@ -95,10 +102,15 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
     return Scaffold(
       backgroundColor: const Color(0xff100e14),
       body: SafeArea(
-        child: FutureBuilder<List<GalleryPicture>>(
+        child: FutureBuilder<ArtworkViewContent>(
           future: _pages,
           builder: (context, snapshot) {
-            final pages = snapshot.data ?? const <GalleryPicture>[];
+            final pages = snapshot.data?.pictures ?? const <GalleryPicture>[];
+            final details = snapshot.data?.details;
+            final discover = widget.onDiscover;
+            final author = details?.author.isNotEmpty == true
+                ? details!.author
+                : widget.work.subtitle;
             return CallbackShortcuts(
               bindings: {
                 const SingleActivator(LogicalKeyboardKey.escape): () =>
@@ -132,8 +144,14 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                 ),
-                                if (widget.work.subtitle.isNotEmpty)
-                                  Text(widget.work.subtitle),
+                                if (author.isNotEmpty &&
+                                    (discover == null ||
+                                        details?.authorId.isNotEmpty != true))
+                                  Text(
+                                    author,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
                               ],
                             ),
                           ),
@@ -142,6 +160,15 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
                         ],
                       ),
                     ),
+                    if (details != null &&
+                        discover != null &&
+                        (details.authorId.isNotEmpty ||
+                            details.tags.isNotEmpty))
+                      _ArtworkLinks(
+                        work: details,
+                        author: author,
+                        onDiscover: discover,
+                      ),
                     Expanded(
                       child: pages.isNotEmpty
                           ? PageView.builder(
@@ -229,4 +256,71 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
       ),
     );
   }
+}
+
+class _ArtworkLinks extends StatelessWidget {
+  const _ArtworkLinks({
+    required this.work,
+    required this.author,
+    required this.onDiscover,
+  });
+
+  final PixivWork work;
+  final String author;
+  final ValueChanged<PixivDiscovery> onDiscover;
+
+  @override
+  Widget build(BuildContext context) {
+    final authorLabel = author.isEmpty ? work.authorId : author;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(52, 0, 22, 6),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 100),
+          child: SingleChildScrollView(
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              children: [
+                if (work.authorId.isNotEmpty)
+                  _chip(
+                    label: authorLabel,
+                    kind: PixivFeedKind.author,
+                    query: work.authorId,
+                    title: '作者 · $authorLabel',
+                    icon: const Icon(Icons.person_outline_rounded, size: 16),
+                  ),
+                for (final tag in work.tags)
+                  _chip(
+                    label: '#$tag',
+                    kind: PixivFeedKind.tag,
+                    query: tag,
+                    title: '标签 · $tag',
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _chip({
+    required String label,
+    required PixivFeedKind kind,
+    required String query,
+    required String title,
+    Widget? icon,
+  }) => Tooltip(
+    message: title,
+    child: ActionChip(
+      avatar: icon,
+      label: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 205),
+        child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+      ),
+      onPressed: () => onDiscover((kind: kind, query: query, title: title)),
+    ),
+  );
 }

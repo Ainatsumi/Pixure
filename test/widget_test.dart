@@ -15,6 +15,8 @@ const work = PixivWork(
   id: '12345',
   title: '多页样例',
   author: '示例作者',
+  authorId: '54321',
+  tags: ['示例标签'],
   width: 500,
   height: 650,
   pageCount: 3,
@@ -23,6 +25,9 @@ const work = PixivWork(
 
 class _FixtureSource implements PixivSource, LocalLibrary {
   final requests = <(String, int)>[];
+  final feedRequests = <(PixivFeedKind, String, int)>[];
+  PixivBatch Function(String query, int page)? feedResponse;
+  final artworkRequests = <String>[];
   String? downloadedId;
   String? downloadedDirectory;
   var loginChecks = 0;
@@ -70,18 +75,33 @@ class _FixtureSource implements PixivSource, LocalLibrary {
   }
 
   @override
-  Future<PixivBatch> works(String query, int page) async {
+  Future<PixivBatch> works(
+    String query,
+    int page, {
+    required PixivFeedKind kind,
+  }) async {
     requests.add((query, page));
-    return (works: [work], more: page == 1);
+    feedRequests.add((kind, query, page));
+    return feedResponse?.call(query, page) ?? (works: [work], more: page == 1);
   }
 
   @override
-  Future<List<PixivWork>> pages(PixivWork value) async {
+  Future<PixivWork> artwork(String reference) async {
+    artworkRequests.add(reference);
+    if (reference == work.id || reference == work.url) return work;
+    throw const PixivException(
+      '请输入 Pixiv 作品链接或作品 ID。',
+      code: 'invalid_artwork',
+    );
+  }
+
+  @override
+  Future<PixivArtwork> details(PixivWork value) async {
     pageRequests.add(value.id);
     if (pagesNeedLogin && loginState != PixivLoginStatus.signedIn) {
       throw const PixivException('Pixiv 要求登录。请登录后重试。', code: 'login_required');
     }
-    return [value, value, value];
+    return (work: value, pages: [value, value, value]);
   }
 
   @override
@@ -290,4 +310,267 @@ void main() {
     expect(find.byType(SliverMasonryGrid), findsOneWidget);
     expect(image, findsOneWidget);
   });
+
+  testWidgets(
+    'Pixiv feeds restore scroll and keep results on request failure',
+    (tester) async {
+      tester.view.physicalSize = const Size(1240, 750);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      (String, int)? failure;
+      final source = _FixtureSource()
+        ..feedResponse = (query, page) {
+          if ((query, page) == failure) throw const PixivException('连接中断');
+          if (query == '空结果') return (works: <PixivWork>[], more: false);
+          return (
+            works: List.generate(24, (index) {
+              final number = (page - 1) * 23 + index;
+              return PixivWork(
+                id: '$query-$number',
+                title: '$query 作品 $number',
+                author: work.author,
+                width: 500,
+                height: 720 - index * 8,
+                pageCount: work.pageCount,
+                cover: work.cover,
+              );
+            }),
+            more: page < 2,
+          );
+        };
+      await tester.pumpWidget(
+        PixureApp(
+          source: source,
+          localLibrary: source,
+          layouts: GalleryLayouts(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      ScrollPosition position() => tester
+          .state<ScrollableState>(
+            find.descendant(
+              of: find.byType(CustomScrollView),
+              matching: find.byType(Scrollable),
+            ),
+          )
+          .position;
+
+      position().jumpTo(position().maxScrollExtent);
+      await tester.pumpAndSettle();
+      // Masonry estimates the extent until the final row is laid out.
+      position().jumpTo(position().maxScrollExtent);
+      await tester.pumpAndSettle();
+      final beforeAppend = position().pixels;
+      failure = ('', 2);
+      await tester.tap(find.text('加载更多'));
+      await tester.pumpAndSettle();
+      expect(find.text('连接中断'), findsOneWidget);
+      expect(position().pixels, closeTo(beforeAppend, 1));
+      expect(find.byKey(const ValueKey('work-hit--23')), findsOneWidget);
+
+      failure = null;
+      await tester.tap(find.text('重试加载更多'));
+      await tester.pumpAndSettle();
+      expect(source.requests, [('', 1), ('', 2), ('', 2)]);
+      expect(find.byKey(const ValueKey('work-hit--23')), findsOneWidget);
+      position().jumpTo(1900);
+      await tester.pumpAndSettle();
+      final dailyOffset = position().pixels;
+      expect(dailyOffset, greaterThan(beforeAppend));
+      expect(find.byKey(const ValueKey('work-hit--32')), findsOneWidget);
+
+      failure = ('', 1);
+      await tester.tap(find.byTooltip('刷新'));
+      await tester.pumpAndSettle();
+      expect(position().pixels, closeTo(dailyOffset, 1));
+      expect(find.text('重试刷新'), findsOneWidget);
+      expect(find.byKey(const ValueKey('work-hit--32')), findsOneWidget);
+
+      Future<void> submit(String value) async {
+        await tester.enterText(find.byType(TextField), value);
+        await tester.testTextInput.receiveAction(TextInputAction.done);
+        await tester.pumpAndSettle();
+      }
+
+      await submit('初音ミク');
+      position().jumpTo(340);
+      await tester.pumpAndSettle();
+      final searchOffset = position().pixels;
+      await tester.tap(find.text('返回日榜'));
+      await tester.pumpAndSettle();
+      expect(position().pixels, closeTo(dailyOffset, 1));
+      expect(find.text('重试刷新'), findsOneWidget);
+      await tester.tap(find.text('返回搜索'));
+      await tester.pumpAndSettle();
+      expect(position().pixels, closeTo(searchOffset, 1));
+      await tester.tap(find.text('本地图库'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Pixiv'));
+      await tester.pumpAndSettle();
+      expect(position().pixels, closeTo(searchOffset, 1));
+      expect(source.requests, [
+        ('', 1),
+        ('', 2),
+        ('', 2),
+        ('', 1),
+        ('初音ミク', 1),
+      ]);
+
+      for (final reference in [work.url, work.id]) {
+        await submit(reference);
+        expect(find.text('1 / 3'), findsOneWidget);
+        await tester.tap(find.byTooltip('下一页'));
+        await tester.pumpAndSettle();
+        expect(find.text('2 / 3'), findsOneWidget);
+        await tester.tap(find.byTooltip('返回图库'));
+        await tester.pumpAndSettle();
+        expect(position().pixels, closeTo(searchOffset, 1));
+      }
+      await submit('https://www.pixiv.net/users/12345');
+      expect(find.text('请输入 Pixiv 作品链接或作品 ID。'), findsOneWidget);
+      expect(position().pixels, closeTo(searchOffset, 1));
+      expect(source.artworkRequests, [
+        work.url,
+        work.id,
+        'https://www.pixiv.net/users/12345',
+      ]);
+      expect(source.pageRequests, [work.id, work.id]);
+
+      await tester.tap(find.text('返回日榜'));
+      await tester.pumpAndSettle();
+      failure = null;
+      await tester.tap(find.text('重试刷新'));
+      await tester.pumpAndSettle();
+      expect(source.requests.last, ('', 1));
+      expect(find.text('重试刷新'), findsNothing);
+
+      await submit('空结果');
+      expect(find.text('没有找到作品'), findsOneWidget);
+      expect(find.text('重试'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Author and tag paging return to the same artwork and rank position',
+    (tester) async {
+      tester.view.physicalSize = const Size(1240, 750);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final source = _FixtureSource()
+        ..feedResponse = (query, page) => (
+          works: List.generate(
+            36,
+            (index) => PixivWork(
+              id: '$query-$page-$index',
+              title: '作品 $page-$index',
+              author: work.author,
+              authorId: work.authorId,
+              tags: work.tags,
+              width: 500,
+              height: 670 - index * 5,
+              pageCount: 3,
+              cover: work.cover,
+            ),
+          ),
+          more: page == 1,
+        );
+      await tester.pumpWidget(
+        PixureApp(
+          source: source,
+          localLibrary: source,
+          layouts: GalleryLayouts(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      ScrollPosition position() => tester
+          .state<ScrollableState>(
+            find.descendant(
+              of: find.byType(CustomScrollView),
+              matching: find.byType(Scrollable),
+            ),
+          )
+          .position;
+
+      Future<void> goTo(double offset) async {
+        position().jumpTo(offset);
+        await tester.pumpAndSettle();
+      }
+
+      await goTo(500);
+      final dailyOffset = position().pixels;
+      await tester.tap(find.text('周榜'));
+      await tester.pumpAndSettle();
+      expect(find.text('Pixiv 周榜'), findsOneWidget);
+      expect(position().pixels, 0);
+      await goTo(950);
+      final weeklyOffset = position().pixels;
+      await tester.tap(find.text('日榜'));
+      await tester.pumpAndSettle();
+      expect(position().pixels, closeTo(dailyOffset, 1));
+      await tester.tap(find.text('周榜'));
+      await tester.pumpAndSettle();
+      expect(position().pixels, closeTo(weeklyOffset, 1));
+      expect(source.feedRequests, [
+        (PixivFeedKind.daily, '', 1),
+        (PixivFeedKind.weekly, '', 1),
+      ]);
+
+      final card = find
+          .byWidgetPredicate(
+            (widget) =>
+                widget is InkWell &&
+                widget.key.toString().contains('work-hit-'),
+          )
+          .hitTestable()
+          .first;
+      await tester.tap(card);
+      await tester.pump(kDoubleTapTimeout);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('打开大图'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('下一页'));
+      await tester.pumpAndSettle();
+      expect(find.text('2 / 3'), findsOneWidget);
+      final originalId = source.pageRequests.single;
+
+      for (final target in [
+        (
+          label: work.author,
+          title: '作者 · ${work.author}',
+          kind: PixivFeedKind.author,
+          query: work.authorId,
+        ),
+        (
+          label: '#${work.tags.single}',
+          title: '标签 · ${work.tags.single}',
+          kind: PixivFeedKind.tag,
+          query: work.tags.single,
+        ),
+      ]) {
+        await tester.tap(find.text(target.label));
+        await tester.pumpAndSettle();
+        expect(find.text(target.title), findsOneWidget);
+        expect(source.feedRequests.last, (target.kind, target.query, 1));
+        await goTo(position().maxScrollExtent);
+        await goTo(position().maxScrollExtent);
+        await tester.tap(find.text('加载更多'));
+        await tester.pumpAndSettle();
+        expect(source.feedRequests.last, (target.kind, target.query, 2));
+        await tester.tap(find.byTooltip('返回作品'));
+        await tester.pumpAndSettle();
+        expect(find.text('2 / 3'), findsOneWidget);
+        expect(source.pageRequests, [originalId]);
+      }
+      await tester.tap(find.byTooltip('返回图库'));
+      await tester.pumpAndSettle();
+      expect(find.text('Pixiv 周榜'), findsOneWidget);
+      expect(position().pixels, closeTo(weeklyOffset, 1));
+      expect(source.loginChecks, 1);
+      expect(source.feedRequests, hasLength(6));
+    },
+  );
 }

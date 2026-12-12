@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import threading
@@ -18,8 +19,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from image_organizer.config import default_home
 from image_organizer.core.library import scan_folder
-from image_organizer.core.pixiv import PixivLoginRequired, artwork_id, download_work
+from image_organizer.core.pixiv import PixivLoginRequired, _ID, artwork_id, download_work
 from image_organizer.core.pixiv_gallery import PixivGallery, PixivItem, _image_url
+
+
+class InvalidArtworkReference(ValueError):
+    pass
 
 
 def serialize(item: PixivItem) -> dict:
@@ -27,6 +32,8 @@ def serialize(item: PixivItem) -> dict:
         "id": item.work_id,
         "title": item.title,
         "author": item.author,
+        "authorId": item.author_id,
+        "tags": item.tags,
         "width": item.width or 0,
         "height": item.height or 0,
         "pageCount": item.page_count,
@@ -59,6 +66,8 @@ class Bridge:
             self.send({"id": request_id, "error": str(error), "code": "exists"})
         except PixivLoginRequired as error:
             self.send({"id": request_id, "error": str(error), "code": "login_required"})
+        except InvalidArtworkReference as error:
+            self.send({"id": request_id, "error": str(error), "code": "invalid_artwork"})
         except (OSError, ValueError, RuntimeError, EOFError) as error:
             self.send({"id": request_id, "error": str(error)})
         except Exception:
@@ -91,16 +100,36 @@ class Bridge:
             page = request.get("page", 1)
             if not isinstance(query, str) or len(query) > 300 or type(page) is not int or page < 1:
                 raise ValueError("无效的关键词或页码。")
-            items, more = self.gallery.works(query.strip(), page)
+            query = query.strip()
+            kind = request.get("kind", "search" if query else "daily")
+            if kind not in ("daily", "weekly", "search", "author", "tag"):
+                raise ValueError("未知的 Pixiv 列表类型。")
+            if kind == "author" and not re.fullmatch(_ID, query):
+                raise ValueError("无效的 Pixiv 作者 ID。")
+            if kind in ("search", "tag") and not query:
+                raise ValueError("请输入关键词或标签。")
+            items, more = self.gallery.works(query, page, kind)
             return {"items": [serialize(item) for item in items], "more": more}
-        if operation == "pages":
+        if operation == "artwork":
+            reference = request.get("reference")
+            try:
+                if not isinstance(reference, str) or len(reference) > 2048:
+                    raise ValueError()
+                work = artwork_id(reference)
+            except ValueError as error:
+                raise InvalidArtworkReference("请输入 Pixiv 作品链接或作品 ID。") from error
+            return serialize(self.gallery.artwork(work))
+        if operation in ("pages", "detail"):
             item = PixivItem(
                 path=self.gallery.cache,
                 work_id=artwork_id(request["work"]),
                 title=request.get("title", ""),
                 author=request.get("author", ""),
             )
-            return [serialize(page) for page in self.gallery.pages(item)]
+            pages = [serialize(page) for page in self.gallery.pages(item)]
+            if operation == "detail":
+                return {"work": serialize(self.gallery.artwork(item.work_id)), "pages": pages}
+            return pages
         if operation == "image":
             url = _image_url(request.get("url"))
             if not url:

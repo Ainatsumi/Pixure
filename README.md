@@ -24,8 +24,9 @@ flutter build windows --release
 
 ## 使用
 
-- 启动打开日榜。搜索框输入关键词后按回车，也可以通过标题区返回日榜。
-- 单击作品显示侧栏预览，双击进入大图。用左右方向键或按钮翻作品页。
+- 启动打开日榜，标题区可切换到周榜。搜索框输入关键词、Pixiv 作品链接或作品 ID 后按回车。日榜、周榜和最近一次搜索各自保留已加载的作品和滚动位置，直到退出应用。
+- 刷新或加载更多失败时，图库保留已有作品。用标题区的「重试刷新」或「重试加载更多」继续刚才的操作。
+- 单击作品显示侧栏预览，双击进入大图。用左右方向键或按钮翻作品页。点击大图上方的作者名或标签，可在图库中继续浏览和翻页。用「返回作品」或 `Esc` 回到之前看的一页。
 - 启动时会校验专用 Edge 的 Pixiv 登录状态。「登录 Pixiv」打开专用 Edge 窗口。确认登录成功后，Pixure 会自动收起登录窗口、更新状态并回到原作品。提前关闭登录窗口可取消。
 - 点击「下载原图」保存作品全部页面。默认目录为 `%LOCALAPPDATA%\ImageOrganizer\pixiv\<作品ID>`。工具栏可调整本次会话的保存位置。
 - 切到「本地图库」并打开文件夹，或按 `Ctrl+O` 直接选目录。图库会扫描所选文件夹及其子文件夹。单击图片在右侧预览，双击看大图，右键菜单和预览面板都可以复制图片的完整路径。
@@ -35,7 +36,7 @@ flutter build windows --release
 
 - `lib/` 是 Flutter 界面和 Dart 客户端。进程间通信使用标准输入输出。
 - `bridge/` 包含桥接和 Pixiv、本地图片扫描所需的 Python 核心，Windows 构建会随应用打包这部分源码。运行需要本机 Python 和 Pillow。
-- [PROGRESS.md](PROGRESS.md) 记录已验证的流程，[TODO.md](TODO.md) 记录旧版待移植功能。
+- [PROGRESS.md](PROGRESS.md) 记录已验证的流程，[PIXIV_GOALS.md](PIXIV_GOALS.md) 记录 Pixiv 迭代目标，[TODO.md](TODO.md) 记录旧版待移植功能。
 
 ```powershell
 flutter analyze

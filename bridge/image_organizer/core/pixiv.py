@@ -140,6 +140,15 @@ class _Page:
     preview: str = ""
 
 
+@dataclass(frozen=True)
+class _Artwork:
+    title: str
+    author: str
+    author_id: str
+    tags: tuple[str, ...]
+    pages: list[_Page]
+
+
 def artwork_id(value: str) -> str:
     value = value.strip()
     if re.fullmatch(_ID, value):
@@ -158,6 +167,10 @@ def _check_cancel(cancel) -> None:
 
 
 def _read_pages(profile: Path, work: str, cancel) -> list[_Page]:
+    return _read_artwork(profile, work, cancel).pages
+
+
+def _read_artwork(profile: Path, work: str, cancel) -> _Artwork:
     work_url = f"{_PIXIV}/artworks/{work}"
     with open_tab(profile) as browser:
         if browser.call("Page.navigate", url=work_url).get("errorText"):
@@ -203,6 +216,10 @@ def _read_pages(profile: Path, work: str, cancel) -> list[_Page]:
                     if (!Array.isArray(listed.body)) return listed;
                     return {{
                         count: detail.body.pageCount,
+                        title: detail.body.title,
+                        author: detail.body.userName,
+                        authorId: detail.body.userId,
+                        tags: (detail.body.tags?.tags ?? []).map(item => item.tag),
                         pages: listed.body.map(page => ({{
                             url: page.urls?.original, preview: page.urls?.regular,
                             width: page.width, height: page.height
@@ -221,6 +238,8 @@ def _read_pages(profile: Path, work: str, cancel) -> list[_Page]:
         raise OSError("Pixiv 请求过于频繁，请稍后手动重试。")
     if result.get("status") == 401 or is_login_page(result.get("redirect")):
         raise PixivLoginRequired()
+    if result.get("status") == 404:
+        raise OSError("找不到这件 Pixiv 作品，可能已删除或不可访问。")
     if result.get("status") == 403 or result.get("unexpected") or result.get("error") or result.get("redirect"):
         raise OSError("Pixiv 未提供作品信息。请确认作品可访问。")
     if "status" in result:
@@ -228,7 +247,17 @@ def _read_pages(profile: Path, work: str, cancel) -> list[_Page]:
     pages = result.get("pages")
     if not isinstance(pages, list) or not pages or len(pages) != result.get("count"):
         raise OSError("Pixiv 返回的页数不完整。")
-    return [_original_page(page, work, index) for index, page in enumerate(pages)]
+    title, author = result.get("title"), result.get("author")
+    author_id = str(result.get("authorId") or "")
+    tags = result.get("tags")
+    return _Artwork(
+        title=title if isinstance(title, str) and title else work,
+        author=author if isinstance(author, str) else "",
+        author_id=author_id if re.fullmatch(_ID, author_id) else "",
+        tags=tuple(dict.fromkeys(tag for tag in tags if isinstance(tag, str) and tag.strip()))
+        if isinstance(tags, list) else (),
+        pages=[_original_page(page, work, index) for index, page in enumerate(pages)],
+    )
 
 
 def _original_page(page: dict, work: str, index: int) -> _Page:
