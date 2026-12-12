@@ -60,13 +60,63 @@ class PixivWork extends GalleryEntry {
   String get url => 'https://www.pixiv.net/artworks/$id';
 }
 
+class PixivArtist extends GalleryEntry {
+  const PixivArtist({
+    required this.id,
+    required this.title,
+    required this.avatar,
+  });
+
+  factory PixivArtist.fromJson(Json json) => PixivArtist(
+    id: json['id'] as String,
+    title: json['name'] as String,
+    avatar: json['avatar'] as String,
+  );
+
+  @override
+  final String id;
+  @override
+  final String title;
+  final String avatar;
+  @override
+  String get subtitle => '';
+  @override
+  int get width => 1;
+  @override
+  int get height => 1;
+}
+
 typedef PixivBatch = ({List<PixivWork> works, bool more});
+typedef PixivPersonalBatch = ({
+  String owner,
+  int page,
+  List<GalleryEntry> entries,
+  bool more,
+});
 typedef PixivArtwork = ({PixivWork work, List<PixivWork> pages});
 typedef PixivDiscovery = ({PixivFeedKind kind, String query, String title});
 typedef PixivDownloadProgress = ({int done, int total, String? folder});
 typedef DownloadProgress = void Function(PixivDownloadProgress progress);
 
-enum PixivFeedKind { daily, weekly, search, author, tag }
+enum PixivFeedKind {
+  daily,
+  weekly,
+  search,
+  author,
+  tag,
+  bookmarks,
+  following;
+
+  bool get isPersonal => this == bookmarks || this == following;
+}
+
+enum PixivVisibility {
+  public('公开'),
+  private('私密');
+
+  const PixivVisibility(this.label);
+  final String label;
+}
 
 enum PixivLoginStatus {
   signedIn,
@@ -88,6 +138,12 @@ abstract interface class PixivSource {
     String query,
     int page, {
     required PixivFeedKind kind,
+  });
+  Future<PixivPersonalBatch> personal(
+    PixivFeedKind kind,
+    PixivVisibility visibility,
+    int page, {
+    String? expectedOwner,
   });
   Future<PixivWork> artwork(String reference);
   Future<PixivArtwork> details(PixivWork work);

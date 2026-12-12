@@ -71,14 +71,18 @@ def _account_status(indicator: object) -> str:
 def read_login_status(profile: Path) -> str:
     """Verify the account settings page in Edge and report only its login state."""
     with open_tab(profile) as browser:
-        if browser.call("Page.navigate", url=_ACCOUNT_SETTINGS).get("errorText"):
-            return "unknown"
-        deadline = time.monotonic() + 14
-        while time.monotonic() < deadline:
-            status = _account_status(browser.evaluate(_ACCOUNT_INDICATOR))
-            if status != "unknown":
-                return status
-            time.sleep(0.25)
+        return _settings_login_status(browser)
+
+
+def _settings_login_status(browser) -> str:
+    if browser.call("Page.navigate", url=_ACCOUNT_SETTINGS).get("errorText"):
+        return "unknown"
+    deadline = time.monotonic() + 14
+    while time.monotonic() < deadline:
+        status = _account_status(browser.evaluate(_ACCOUNT_INDICATOR))
+        if status != "unknown":
+            return status
+        time.sleep(0.25)
     return "unknown"
 
 

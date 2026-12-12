@@ -28,6 +28,9 @@ class _FixtureSource implements PixivSource, LocalLibrary {
   final requests = <(String, int)>[];
   final feedRequests = <(PixivFeedKind, String, int)>[];
   PixivBatch Function(String query, int page)? feedResponse;
+  final personalRequests = <(PixivFeedKind, PixivVisibility, int, String?)>[];
+  PixivPersonalBatch Function(PixivFeedKind, PixivVisibility, int, String?)?
+  personalResponse;
   final artworkRequests = <String>[];
   String? downloadedId;
   String? downloadedDirectory;
@@ -99,6 +102,20 @@ class _FixtureSource implements PixivSource, LocalLibrary {
   }
 
   @override
+  Future<PixivPersonalBatch> personal(
+    PixivFeedKind kind,
+    PixivVisibility visibility,
+    int page, {
+    String? expectedOwner,
+  }) async {
+    personalRequests.add((kind, visibility, page, expectedOwner));
+    if (loginState != PixivLoginStatus.signedIn) {
+      throw const PixivException('Pixiv 要求登录。请登录后重试。', code: 'login_required');
+    }
+    return personalResponse!(kind, visibility, page, expectedOwner);
+  }
+
+  @override
   Future<PixivArtwork> details(PixivWork value) async {
     pageRequests.add(value.id);
     if (pagesNeedLogin && loginState != PixivLoginStatus.signedIn) {
@@ -134,6 +151,172 @@ class _FixtureSource implements PixivSource, LocalLibrary {
 }
 
 void main() {
+  testWidgets(
+    'Personal tabs retain their positions and reauthenticate the exact page',
+    (tester) async {
+      tester.view.physicalSize = const Size(1240, 750);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      var owner = '302';
+      final source = _FixtureSource()..loginState = PixivLoginStatus.signedIn;
+      source
+          .personalResponse = (kind, visibility, requestedPage, expectedOwner) {
+        final page = expectedOwner == owner ? requestedPage : 1;
+        return (
+          owner: owner,
+          page: page,
+          more: page == 1,
+          entries: kind == PixivFeedKind.following
+              ? List.generate(
+                  28,
+                  (i) =>
+                      PixivArtist(id: '${i + 1}', title: '作者 $i', avatar: ''),
+                )
+              : List.generate(
+                  28,
+                  (i) => PixivWork(
+                    id: '$owner-${visibility.name}-$page-$i',
+                    title: '${visibility.label}作品 $page-$i',
+                    author: work.author,
+                    width: 500,
+                    height: 560,
+                    pageCount: 3,
+                    cover: work.cover,
+                  ),
+                ),
+        );
+      };
+      await tester.pumpWidget(
+        PixureApp(
+          source: source,
+          localLibrary: source,
+          layouts: GalleryLayouts(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      Future<void> openAccount(String label) async {
+        await tester.tap(find.text('已登录 Pixiv'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(MenuItemButton, label));
+        await tester.pumpAndSettle();
+      }
+
+      ScrollPosition position() => tester
+          .state<ScrollableState>(
+            find.descendant(
+              of: find.byType(CustomScrollView),
+              matching: find.byType(Scrollable),
+            ),
+          )
+          .position;
+
+      await openAccount('我的收藏');
+      expect(source.personalRequests.single, (
+        PixivFeedKind.bookmarks,
+        PixivVisibility.public,
+        1,
+        null,
+      ));
+      position().jumpTo(470);
+      await tester.pumpAndSettle();
+      final publicOffset = position().pixels;
+      await tester.tap(find.text('私密'));
+      await tester.pumpAndSettle();
+      expect(source.personalRequests.last, (
+        PixivFeedKind.bookmarks,
+        PixivVisibility.private,
+        1,
+        '302',
+      ));
+      position().jumpTo(810);
+      await tester.pumpAndSettle();
+      final privateOffset = position().pixels;
+      await tester.tap(find.text('公开'));
+      await tester.pumpAndSettle();
+      expect(position().pixels, closeTo(publicOffset, 1));
+      await tester.tap(find.text('私密'));
+      await tester.pumpAndSettle();
+      expect(position().pixels, closeTo(privateOffset, 1));
+      expect(source.personalRequests, hasLength(2));
+
+      for (var i = 0; i < 2; i++) {
+        position().jumpTo(position().maxScrollExtent);
+        await tester.pumpAndSettle();
+      }
+      final failedOffset = position().pixels;
+      source.loginState = PixivLoginStatus.signedOut;
+      await tester.tap(find.text('加载更多'));
+      await tester.pumpAndSettle();
+      expect(find.text('重新登录'), findsOneWidget);
+      await tester.tap(find.text('重新登录'));
+      await tester.pumpAndSettle();
+      expect(find.text('已取消 Pixiv 登录'), findsOneWidget);
+      expect(source.personalRequests, hasLength(3));
+      source.nextLoginState = PixivLoginStatus.signedIn;
+      await tester.tap(find.text('重新登录'));
+      await tester.pumpAndSettle();
+      expect(source.personalRequests.last, (
+        PixivFeedKind.bookmarks,
+        PixivVisibility.private,
+        2,
+        '302',
+      ));
+      expect(position().pixels, closeTo(failedOffset, 1));
+
+      await openAccount('我的关注');
+      expect(source.personalRequests.last, (
+        PixivFeedKind.following,
+        PixivVisibility.public,
+        1,
+        '302',
+      ));
+      final artist = find.byKey(const ValueKey('artist-1'));
+      await tester.tap(artist);
+      await tester.pumpAndSettle();
+      expect(source.feedRequests.last, (PixivFeedKind.author, '1', 1));
+      await tester.tap(find.byTooltip('返回关注'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('artist-1')), findsOneWidget);
+      expect(source.personalRequests, hasLength(5));
+
+      await openAccount('我的收藏');
+      expect(position().pixels, closeTo(failedOffset, 1));
+      owner = '867';
+      await tester.tap(find.byTooltip('刷新'));
+      await tester.pumpAndSettle();
+      expect(position().pixels, 0);
+      await tester.tap(find.text('公开'));
+      await tester.pumpAndSettle();
+      expect(source.personalRequests.last, (
+        PixivFeedKind.bookmarks,
+        PixivVisibility.public,
+        1,
+        '867',
+      ));
+
+      source
+        ..pagesNeedLogin = true
+        ..loginState = PixivLoginStatus.signedOut;
+      await tester.tap(find.byKey(const ValueKey('work-hit-867-public-1-0')));
+      await tester.pump(kDoubleTapTimeout);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('打开大图'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('重新登录'));
+      await tester.pumpAndSettle();
+      expect(find.text('1 / 3'), findsOneWidget);
+      final beforeReturn = source.personalRequests.length;
+      await tester.tap(find.byTooltip('返回图库'));
+      await tester.pumpAndSettle();
+      expect(source.personalRequests.length, beforeReturn + 1);
+      expect(
+        find.byKey(const ValueKey('work-hit-867-public-1-0')),
+        findsOneWidget,
+      );
+    },
+  );
   testWidgets(
     'Verification on start, canceling Edge login and returning to the expired work',
     (tester) async {

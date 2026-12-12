@@ -74,6 +74,33 @@ class PythonPixiv implements PixivSource, LocalLibrary {
   }
 
   @override
+  Future<PixivPersonalBatch> personal(
+    PixivFeedKind kind,
+    PixivVisibility visibility,
+    int page, {
+    String? expectedOwner,
+  }) async {
+    final result = await _request(
+      'personal',
+      arguments: {
+        'kind': kind.name,
+        'visibility': visibility.name,
+        'page': page,
+        'expectedOwner': expectedOwner,
+      },
+    ) as Json;
+    final items = (result['items'] as List).cast<Json>();
+    return (
+      owner: result['owner'] as String,
+      page: result['page'] as int,
+      entries: kind == PixivFeedKind.bookmarks
+          ? items.map(PixivWork.fromJson).toList()
+          : items.map(PixivArtist.fromJson).toList(),
+      more: result['more'] as bool,
+    );
+  }
+
+  @override
   Future<PixivArtwork> details(PixivWork work) async {
     final result = await _request(
       'detail',

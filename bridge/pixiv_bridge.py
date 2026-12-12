@@ -111,6 +111,20 @@ class Bridge:
                 raise ValueError("请输入关键词或标签。")
             items, more = self.gallery.works(query, page, kind)
             return {"items": [serialize(item) for item in items], "more": more}
+        if operation == "personal":
+            kind, visibility = request.get("kind"), request.get("visibility")
+            page, expected_owner = request.get("page", 1), request.get("expectedOwner")
+            if (kind not in ("bookmarks", "following") or visibility not in ("public", "private")
+                    or type(page) is not int or page < 1
+                    or (expected_owner is not None and (
+                        not isinstance(expected_owner, str) or not re.fullmatch(_ID, expected_owner)))):
+                raise ValueError("无效的 Pixiv 账号列表请求。")
+            owner, actual_page, items, more = self.gallery.personal(kind, visibility, page, expected_owner)
+            if kind == "bookmarks":
+                rows = [serialize(item) for item in items]
+            else:
+                rows = [{"id": item.id, "name": item.name, "avatar": item.avatar} for item in items]
+            return {"owner": owner, "page": actual_page, "items": rows, "more": more}
         if operation == "artwork":
             reference = request.get("reference")
             try:

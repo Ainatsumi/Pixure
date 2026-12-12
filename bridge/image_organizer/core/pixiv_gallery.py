@@ -20,7 +20,7 @@ from .edge_session import open_login, open_tab
 from .models import ImageItem
 from .pixiv import (
     PixivLoginRequired, _ID, _NoRedirect, _PIXIV, _check_cancel, _read_artwork, artwork_id,
-    download_work, is_login_page, login_automatically, read_login_status,
+    _settings_login_status, download_work, is_login_page, login_automatically, read_login_status,
 )
 
 
@@ -49,7 +49,16 @@ class PixivItem(ImageItem):
         return f"pixiv:{self.work_id}:{self.page_index}"
 
 
+@dataclass(frozen=True)
+class PixivArtist:
+    id: str
+    name: str
+    avatar: str
+
+
 def _image_url(url):
+    if not isinstance(url, str):
+        return ""
     parsed = urlsplit(url or "")
     return url if parsed.scheme == "https" and parsed.netloc == "i.pximg.net" else ""
 
@@ -92,9 +101,10 @@ class PixivGallery:
             return status
 
     @contextmanager
-    def _list_tab(self):
+    def _list_tab(self, landing="/ranking.php?mode=daily&content=illust"):
         with self._session, open_tab(self.profile) as browser:
-            browser.call("Page.navigate", url=f"{_PIXIV}/ranking.php?mode=daily&content=illust")
+            if browser.call("Page.navigate", url=f"{_PIXIV}{landing}").get("errorText"):
+                raise OSError("无法连接 Pixiv，请检查网络。")
             for _ in range(56):
                 ready = browser.evaluate(
                     "document.readyState !== 'loading' ? location.origin + location.pathname : ''"
@@ -159,6 +169,57 @@ class PixivGallery:
                 more = bool(result.get("next"))
         return self._list_items(rows), more
 
+    @staticmethod
+    def _own_user(browser):
+        # Pixiv redirects its legacy bookmarks entry to the active account's own page.
+        route = re.compile(rf"{re.escape(_PIXIV)}/(?:[a-z]{{2}}(?:-[a-z]{{2}})?/)?"
+                           rf"users/({_ID})/bookmarks/artworks/?$")
+        for _ in range(30):
+            ready = browser.evaluate("document.readyState !== 'loading' ? location.origin + location.pathname : ''")
+            if is_login_page(ready):
+                raise PixivLoginRequired()
+            match = route.fullmatch(ready or "")
+            if match:
+                return match[1]
+            if isinstance(ready, str) and re.fullmatch(rf"{re.escape(_PIXIV)}/(?:[a-z]{{2}}/?)?", ready):
+                break
+            time.sleep(.25)
+        if _settings_login_status(browser) == "signed_out":
+            raise PixivLoginRequired()
+        raise OSError("无法确认当前 Pixiv 账号，请重试或使用 Edge 重新登录。")
+
+    def personal(self, kind, visibility, page, expected_owner):
+        bookmarks = kind == "bookmarks"
+        size = 48 if bookmarks else 24
+        endpoint = "illusts/bookmarks" if bookmarks else "following"
+        key = "works" if bookmarks else "users"
+        with self._list_tab("/bookmark.php") as browser:
+            owner = self._own_user(browser)
+            if expected_owner != owner:
+                page = 1
+            offset = (page - 1) * size
+            params = urlencode({"tag": "", "offset": offset, "limit": size,
+                                "rest": "hide" if visibility == "private" else "show"})
+            result = self._list_json(browser, f"/ajax/user/{owner}/{endpoint}?{params}")
+        body = result.get("body")
+        rows = body.get(key) if isinstance(body, dict) else None
+        total = body.get("total") if isinstance(body, dict) else None
+        if not isinstance(rows, list) or type(total) is not int or total < 0:
+            raise OSError("Pixiv 返回的账号列表不完整，请重试。")
+        items = self._list_items(rows) if bookmarks else self._artists(rows)
+        return owner, page, items, bool(rows) and offset + len(rows) < total
+
+    @staticmethod
+    def _artists(rows):
+        artists = []
+        for row in rows:
+            if isinstance(row, dict):
+                user = str(row.get("userId") or "")
+                name = row.get("userName")
+                if re.fullmatch(_ID, user) and isinstance(name, str) and name:
+                    artists.append(PixivArtist(user, name, _image_url(row.get("profileImageUrl"))))
+        return artists
+
     def _author_works(self, browser, author, page):
         base = f"/ajax/user/{author}/profile"
         snapshot = self._author_ids.get(author) if page > 1 else None
@@ -195,6 +256,8 @@ class PixivGallery:
     def _list_items(self, rows):
         items = []
         for row in rows:
+            if not isinstance(row, dict):
+                continue
             work = str(row.get("id") or row.get("illust_id") or "")
             cover = _image_url(row.get("url"))
             if not work.isascii() or not work.isdecimal() or not cover:

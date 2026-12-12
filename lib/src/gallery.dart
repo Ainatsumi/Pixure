@@ -19,11 +19,13 @@ class GalleryHome extends StatefulWidget {
     required this.layouts,
     super.key,
   }) : _discovery = null,
-       _sharedSession = null;
+       _sharedSession = null,
+       _returnLabel = null;
 
   const GalleryHome._related(
     this._discovery,
-    this._sharedSession, {
+    this._sharedSession,
+    this._returnLabel, {
     required this.source,
     required this.localLibrary,
     required this.layouts,
@@ -34,20 +36,27 @@ class GalleryHome extends StatefulWidget {
   final GalleryLayouts layouts;
   final PixivDiscovery? _discovery;
   final _GallerySession? _sharedSession;
+  final String? _returnLabel;
 
   @override
   State<GalleryHome> createState() => _GalleryHomeState();
 }
 
 class _PixivFeed {
-  _PixivFeed(this.kind, this.title, {this.query = ''});
+  _PixivFeed(
+    this.kind,
+    this.title, {
+    this.query = '',
+    this.visibility = PixivVisibility.public,
+  });
 
   final PixivFeedKind kind;
   final String title;
   final String query;
-  final scroll = ScrollController(keepScrollOffset: false);
-  List<PixivWork> works = [];
-  PixivWork? selected;
+  final PixivVisibility visibility;
+  var scroll = ScrollController(keepScrollOffset: false);
+  List<GalleryEntry> entries = [];
+  GalleryEntry? selected;
   ({int page, Object error})? failure;
   var page = 0;
   var loading = false;
@@ -73,6 +82,8 @@ class _GallerySession extends ChangeNotifier {
   var loginCheckId = 0;
   var loginRequired = false;
   var loggingIn = false;
+  String? personalOwner;
+  var personalVerified = false;
   var _disposed = false;
 
   void update(VoidCallback change) {
@@ -101,7 +112,23 @@ class _GalleryHomeState extends State<GalleryHome> {
   late final _session = widget._sharedSession ?? _GallerySession();
   final _daily = _PixivFeed(PixivFeedKind.daily, 'Pixiv 日榜');
   final _weekly = _PixivFeed(PixivFeedKind.weekly, 'Pixiv 周榜');
+  final _personalFeeds = {
+    for (final visibility in PixivVisibility.values) ...{
+      (PixivFeedKind.bookmarks, visibility): _PixivFeed(
+        PixivFeedKind.bookmarks,
+        '我的收藏',
+        visibility: visibility,
+      ),
+      (PixivFeedKind.following, visibility): _PixivFeed(
+        PixivFeedKind.following,
+        '我的关注',
+        visibility: visibility,
+      ),
+    },
+  };
+  final _personalVisibility = <PixivFeedKind, PixivVisibility>{};
   late _PixivFeed _ranking = _daily;
+  late _PixivFeed _browseFeed = _daily;
   late _PixivFeed _feed;
   _PixivFeed? _lastSearch;
   Object? _artworkLookup;
@@ -138,9 +165,19 @@ class _GalleryHomeState extends State<GalleryHome> {
   }
 
   bool get _isLocal => _source == GallerySource.local;
+  bool get _isPersonal => !_isLocal && _feed.kind.isPersonal;
+  bool get _showPersonalContent => !_isPersonal || _session.personalVerified;
   bool get _masonry => widget.layouts.masonry(_source);
-  List<GalleryEntry> get _entries => _isLocal ? _localImages : _feed.works;
-  GalleryEntry? get _selection => _isLocal ? _localSelected : _feed.selected;
+  List<GalleryEntry> get _entries => _isLocal
+      ? _localImages
+      : _showPersonalContent
+      ? _feed.entries
+      : [];
+  GalleryEntry? get _selection => _isLocal
+      ? _localSelected
+      : _showPersonalContent
+      ? _feed.selected
+      : null;
 
   @override
   void initState() {
@@ -168,6 +205,9 @@ class _GalleryHomeState extends State<GalleryHome> {
     _daily.scroll.dispose();
     _weekly.scroll.dispose();
     _lastSearch?.scroll.dispose();
+    for (final feed in _personalFeeds.values) {
+      feed.scroll.dispose();
+    }
     if (_related) _feed.scroll.dispose();
     _localScroll.dispose();
     super.dispose();
@@ -243,34 +283,60 @@ class _GalleryHomeState extends State<GalleryHome> {
 
   Future<void> _load(_PixivFeed feed, {int page = 1}) async {
     if (_loggingIn || feed.loading) return;
+    final loginCheck = _session.loginCheckId;
     setState(() {
       feed.loading = true;
       feed.failure = null;
     });
     try {
-      final batch = await widget.source.works(
-        feed.query,
-        page,
-        kind: feed.kind,
-      );
-      if (!mounted) return;
-      final works = <String, PixivWork>{
-        if (page > 1)
-          for (final work in feed.works) work.id: work,
-        for (final work in batch.works) work.id: work,
+      final personal = feed.kind.isPersonal
+          ? await widget.source.personal(
+              feed.kind,
+              feed.visibility,
+              page,
+              expectedOwner: _session.personalOwner,
+            )
+          : null;
+      final online = personal == null
+          ? await widget.source.works(feed.query, page, kind: feed.kind)
+          : null;
+      if (!mounted ||
+          (personal != null && loginCheck != _session.loginCheckId)) {
+        return;
+      }
+      final actualPage = personal?.page ?? page;
+      final ownerChanged =
+          personal != null && _session.personalOwner != personal.owner;
+      final unique = <String, GalleryEntry>{
+        if (actualPage > 1 && !ownerChanged)
+          for (final entry in feed.entries) entry.id: entry,
+        for (final entry in personal?.entries ?? online!.works) entry.id: entry,
       };
       setState(() {
-        feed.works = works.values.toList();
-        feed.selected = works[feed.selected?.id];
-        feed.more = batch.more;
-        feed.page = page;
+        if (ownerChanged) _resetPersonalFeeds();
+        feed.entries = unique.values.toList();
+        feed.selected = unique[feed.selected?.id];
+        feed.more = personal?.more ?? online!.more;
+        feed.page = actualPage;
       });
+      if (personal != null) {
+        _session.update(() {
+          _session.personalOwner = personal.owner;
+          _session.personalVerified = true;
+          _session.loginRequired = false;
+          _session.loginStatus = PixivLoginStatus.signedIn;
+        });
+      }
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted ||
+          (feed.kind.isPersonal && loginCheck != _session.loginCheckId)) {
+        return;
+      }
       if ((identical(feed, _feed) ||
               identical(feed, _daily) ||
               identical(feed, _weekly) ||
-              identical(feed, _lastSearch)) &&
+              identical(feed, _lastSearch) ||
+              feed.kind.isPersonal) &&
           error is PixivException &&
           error.requiresLogin) {
         _requireLogin();
@@ -281,12 +347,51 @@ class _GalleryHomeState extends State<GalleryHome> {
     }
   }
 
+  void _resetPersonalFeeds() {
+    for (final feed in _personalFeeds.values) {
+      final previous = feed.scroll;
+      feed.scroll = ScrollController(keepScrollOffset: false);
+      previous.dispose();
+      feed.entries = [];
+      feed.selected = null;
+      feed.failure = null;
+      feed.more = false;
+      feed.page = 0;
+    }
+  }
+
   void _showFeed(_PixivFeed feed) {
     _search.text = feed.kind == PixivFeedKind.search ? feed.query : '';
     setState(() {
       _feed = feed;
+      if (!feed.kind.isPersonal) _browseFeed = feed;
       _artworkLookup = null;
     });
+  }
+
+  void _showPersonal(PixivFeedKind kind, [PixivVisibility? visibility]) {
+    final scope =
+        visibility ?? _personalVisibility[kind] ?? PixivVisibility.public;
+    _personalVisibility[kind] = scope;
+    final feed = _personalFeeds[(kind, scope)]!;
+    _showFeed(feed);
+    if (feed.failure == null &&
+        (feed.page == 0 || !_session.personalVerified)) {
+      unawaited(_load(feed, page: feed.page == 0 ? 1 : feed.page));
+    }
+  }
+
+  Future<void> _loginFromMenu() async {
+    final feed = _feed;
+    if (await _openLogin() &&
+        mounted &&
+        _isPersonal &&
+        identical(_feed, feed)) {
+      await _load(
+        feed,
+        page: feed.failure?.page ?? (feed.page == 0 ? 1 : feed.page),
+      );
+    }
   }
 
   void _showRanking(_PixivFeed feed) {
@@ -410,6 +515,7 @@ class _GalleryHomeState extends State<GalleryHome> {
       _session.loginCheckId++;
       _session.loginRequired = true;
       _session.loginStatus = PixivLoginStatus.signedOut;
+      _session.personalVerified = false;
     });
   }
 
@@ -418,6 +524,7 @@ class _GalleryHomeState extends State<GalleryHome> {
     _session.update(() {
       _session.loginCheckId++;
       _session.loggingIn = true;
+      _session.personalVerified = false;
     });
     _notice('请在 Edge 登录 Pixiv。登录成功后会自动返回，关窗可取消。');
     try {
@@ -618,7 +725,7 @@ class _GalleryHomeState extends State<GalleryHome> {
     setState(() {
       if (entry is LocalImage) {
         _localSelected = entry;
-      } else if (entry is PixivWork) {
+      } else {
         _feed.selected = entry;
       }
     });
@@ -741,25 +848,81 @@ class _GalleryHomeState extends State<GalleryHome> {
     unawaited(
       Navigator.of(context).push(route).whenComplete(() {
         if (identical(_viewerRoute, route)) _viewerRoute = null;
+        _resumePersonalAfterNavigation();
       }),
     );
   }
 
-  void _browseRelated(PixivDiscovery target) {
+  void _browseRelated(PixivDiscovery target, {String returnLabel = '返回作品'}) {
     if (_loggingIn) {
       _notice('当前操作完成后可继续浏览。');
       return;
     }
     unawaited(
-      Navigator.of(context).push<void>(
-        MaterialPageRoute(
-          builder: (context) => GalleryHome._related(
-            target,
-            _session,
-            source: widget.source,
-            localLibrary: widget.localLibrary,
-            layouts: widget.layouts,
-          ),
+      Navigator.of(context)
+          .push<void>(
+            MaterialPageRoute(
+              builder: (context) => GalleryHome._related(
+                target,
+                _session,
+                returnLabel,
+                source: widget.source,
+                localLibrary: widget.localLibrary,
+                layouts: widget.layouts,
+              ),
+            ),
+          )
+          .whenComplete(_resumePersonalAfterNavigation),
+    );
+  }
+
+  void _resumePersonalAfterNavigation() {
+    if (mounted &&
+        _isPersonal &&
+        !_session.personalVerified &&
+        _session.loginStatus == PixivLoginStatus.signedIn) {
+      _showPersonal(_feed.kind, _feed.visibility);
+    }
+  }
+
+  Widget _accountButton() {
+    final enabled = !_loggingIn && _artworkLookup == null;
+    if (_related) {
+      return OutlinedButton.icon(
+        onPressed: enabled && !_feed.loading ? _openLogin : null,
+        icon: const Icon(Icons.person_outline_rounded),
+        label: Text(_loginLabel),
+      );
+    }
+    return MenuAnchor(
+      menuChildren: [
+        MenuItemButton(
+          leadingIcon: const Icon(Icons.bookmark_outline_rounded),
+          onPressed: () => _showPersonal(PixivFeedKind.bookmarks),
+          child: const Text('我的收藏'),
+        ),
+        MenuItemButton(
+          leadingIcon: const Icon(Icons.people_outline_rounded),
+          onPressed: () => _showPersonal(PixivFeedKind.following),
+          child: const Text('我的关注'),
+        ),
+        const Divider(height: 1),
+        MenuItemButton(
+          leadingIcon: const Icon(Icons.login_rounded),
+          onPressed: _feed.loading ? null : _loginFromMenu,
+          child: const Text('在 Edge 登录'),
+        ),
+      ],
+      builder: (context, controller, _) => OutlinedButton.icon(
+        onPressed: enabled ? controller.open : null,
+        icon: const Icon(Icons.person_outline_rounded),
+        label: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(_loginLabel),
+            const SizedBox(width: 4),
+            const Icon(Icons.arrow_drop_down_rounded),
+          ],
         ),
       ),
     );
@@ -947,13 +1110,14 @@ class _GalleryHomeState extends State<GalleryHome> {
             ] else
               const Spacer(),
             const SizedBox(width: 12),
-            IconButton(
-              onPressed: _toggleLayout,
-              tooltip: _masonry ? '切换网格' : '切换瀑布流',
-              icon: Icon(
-                _masonry ? Icons.dashboard_outlined : Icons.grid_view_rounded,
+            if (!_isPersonal || _feed.kind != PixivFeedKind.following)
+              IconButton(
+                onPressed: _toggleLayout,
+                tooltip: _masonry ? '切换网格' : '切换瀑布流',
+                icon: Icon(
+                  _masonry ? Icons.dashboard_outlined : Icons.grid_view_rounded,
+                ),
               ),
-            ),
             IconButton(
               onPressed: () => setState(() => _preview = !_preview),
               isSelected: _preview,
@@ -968,13 +1132,7 @@ class _GalleryHomeState extends State<GalleryHome> {
                 icon: const Icon(Icons.settings_outlined),
               ),
               const SizedBox(width: 9),
-              OutlinedButton.icon(
-                onPressed: _loggingIn || _feed.loading || _artworkLookup != null
-                    ? null
-                    : _openLogin,
-                icon: const Icon(Icons.person_outline_rounded),
-                label: Text(_loginLabel),
-              ),
+              _accountButton(),
             ],
           ],
         ),
@@ -1001,7 +1159,7 @@ class _GalleryHomeState extends State<GalleryHome> {
               if (_related) ...[
                 IconButton(
                   onPressed: () => Navigator.of(context).pop(),
-                  tooltip: '返回作品',
+                  tooltip: widget._returnLabel ?? '返回作品',
                   icon: const Icon(Icons.arrow_back_rounded),
                 ),
                 const SizedBox(width: 8),
@@ -1025,7 +1183,26 @@ class _GalleryHomeState extends State<GalleryHome> {
                   icon: const Icon(Icons.folder_open_outlined),
                   label: const Text('打开文件夹'),
                 )
-              else if (!_related) ...[
+              else if (_isPersonal) ...[
+                TextButton(
+                  onPressed: () => _showFeed(_browseFeed),
+                  child: const Text('返回浏览'),
+                ),
+                SegmentedButton<PixivVisibility>(
+                  segments: [
+                    for (final scope in PixivVisibility.values)
+                      ButtonSegment(value: scope, label: Text(scope.label)),
+                  ],
+                  selected: {_feed.visibility},
+                  showSelectedIcon: false,
+                  style: const ButtonStyle(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onSelectionChanged: _loggingIn
+                      ? null
+                      : (value) => _showPersonal(_feed.kind, value.single),
+                ),
+              ] else if (!_related) ...[
                 if (_feed == _ranking)
                   SegmentedButton<PixivFeedKind>(
                     segments: const [
@@ -1108,27 +1285,47 @@ class _GalleryHomeState extends State<GalleryHome> {
 
   Widget _galleryViews() {
     if (_related) return _galleryView(_feed);
-    final feeds = [_daily, _weekly, ?_lastSearch];
+    final feeds = [_daily, _weekly, ?_lastSearch, ..._personalFeeds.values];
+    final masked = !_showPersonalContent && _feed.entries.isNotEmpty;
     Widget panel(_PixivFeed? feed) {
-      final visible = _isLocal ? feed == null : identical(feed, _feed);
+      final visible = _isLocal
+          ? feed == null
+          : identical(feed, _feed) && !masked;
       return TickerMode(
         key: ObjectKey(feed),
         enabled: visible,
-        child: ExcludeFocus(excluding: !visible, child: _galleryView(feed)),
+        child: ExcludeFocus(
+          excluding: !visible,
+          child: ExcludeSemantics(
+            excluding: !visible,
+            child: _galleryView(feed),
+          ),
+        ),
       );
     }
 
     // Keep each masonry sliver mounted so it retains its measured columns
     // when switching back to a deeply scrolled list.
-    return IndexedStack(
+    final views = IndexedStack(
       index: _isLocal ? 0 : feeds.indexOf(_feed) + 1,
       sizing: StackFit.expand,
       children: [panel(null), for (final feed in feeds) panel(feed)],
     );
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        views,
+        if (masked)
+          ColoredBox(
+            color: Theme.of(context).colorScheme.surface,
+            child: Center(child: _emptyState(_feed, verifyAccount: true)),
+          ),
+      ],
+    );
   }
 
   Widget _galleryView(_PixivFeed? feed) {
-    final entries = feed?.works ?? _localImages;
+    final entries = feed?.entries ?? _localImages;
     if (entries.isEmpty) {
       return Center(child: _emptyState(feed));
     }
@@ -1138,6 +1335,7 @@ class _GalleryHomeState extends State<GalleryHome> {
     );
     final selected = feed == null ? _localSelected : feed.selected;
     return Scrollbar(
+      key: ObjectKey(controller),
       controller: controller,
       child: LayoutBuilder(
         builder: (context, constraints) {
@@ -1154,7 +1352,13 @@ class _GalleryHomeState extends State<GalleryHome> {
             slivers: [
               SliverPadding(
                 padding: const EdgeInsets.fromLTRB(24, 2, 24, 18),
-                sliver: masonry
+                sliver: feed?.kind == PixivFeedKind.following
+                    ? SliverList.builder(
+                        itemCount: entries.length,
+                        itemBuilder: (context, index) =>
+                            _artistRow(entries[index] as PixivArtist),
+                      )
+                    : masonry
                     ? SliverMasonryGrid.count(
                         crossAxisCount: columns,
                         mainAxisSpacing: 14,
@@ -1202,25 +1406,43 @@ class _GalleryHomeState extends State<GalleryHome> {
             ? '重新登录'
             : page > 1
             ? '重试加载更多'
-            : feed.works.isEmpty
+            : feed.entries.isEmpty
             ? '重试'
             : '重试刷新',
       ),
     );
   }
 
-  Widget _emptyState(_PixivFeed? feed) {
+  Widget _emptyState(_PixivFeed? feed, {bool verifyAccount = false}) {
     final local = feed == null;
     final loading = feed?.loading ?? _localLoading;
     final failure = feed?.failure;
     final error = local ? _localError : failure?.error.toString();
     if (loading) return const CircularProgressIndicator();
+    if (verifyAccount && failure == null) {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Text('验证当前 Pixiv 账号后继续浏览'),
+          TextButton(
+            onPressed: _loggingIn
+                ? null
+                : () => _showPersonal(feed!.kind, feed.visibility),
+            child: const Text('验证账号'),
+          ),
+        ],
+      );
+    }
     final message = local
         ? _localRoot == null
               ? '打开文件夹以浏览本地图片'
               : '未找到可浏览的图片'
         : feed.more
         ? '这一页没有可浏览的作品'
+        : feed.kind == PixivFeedKind.bookmarks
+        ? '暂无${feed.visibility.label}收藏'
+        : feed.kind == PixivFeedKind.following
+        ? '暂无${feed.visibility.label}关注'
         : '没有找到作品';
     return Padding(
       padding: const EdgeInsets.all(24),
@@ -1251,6 +1473,43 @@ class _GalleryHomeState extends State<GalleryHome> {
         ],
       ),
     );
+  }
+
+  Widget _artistRow(PixivArtist artist) => Card(
+    margin: const EdgeInsets.only(bottom: 8),
+    child: ListTile(
+      key: ValueKey('artist-${artist.id}'),
+      leading: _artistAvatar(artist, 20),
+      selected: _selection?.id == artist.id,
+      title: Text(artist.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+      trailing: const Icon(Icons.chevron_right_rounded),
+      onTap: () => _openArtist(artist),
+    ),
+  );
+
+  Widget _artistAvatar(PixivArtist artist, double radius) => CircleAvatar(
+    radius: radius,
+    child: artist.avatar.isEmpty
+        ? const Icon(Icons.person_outline_rounded)
+        : ClipOval(
+            child: SizedBox.square(
+              dimension: radius * 2,
+              child: GalleryImage(
+                picture: _remotePicture((url: artist.avatar, fallback: '')),
+                fit: BoxFit.cover,
+                decodeWidth: (radius * 4).round(),
+              ),
+            ),
+          ),
+  );
+
+  void _openArtist(PixivArtist artist) {
+    _select(artist);
+    _browseRelated((
+      kind: PixivFeedKind.author,
+      query: artist.id,
+      title: '作者 · ${artist.title}',
+    ), returnLabel: '返回关注');
   }
 
   Widget _card(
@@ -1343,6 +1602,7 @@ class _GalleryHomeState extends State<GalleryHome> {
 
   Widget _previewPane(ThemeData theme) {
     final work = _selection;
+    final following = _isPersonal && _feed.kind == PixivFeedKind.following;
     return DecoratedBox(
       decoration: BoxDecoration(
         color: theme.colorScheme.surfaceContainer,
@@ -1351,7 +1611,38 @@ class _GalleryHomeState extends State<GalleryHome> {
         ),
       ),
       child: work == null
-          ? Center(child: Text(_isLocal ? '选择图片后预览' : '选择作品后预览'))
+          ? Center(
+              child: Text(
+                following
+                    ? '点击作者查看作品'
+                    : _isLocal
+                    ? '选择图片后预览'
+                    : '选择作品后预览',
+              ),
+            )
+          : work is PixivArtist
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _artistAvatar(work, 34),
+                    const SizedBox(height: 12),
+                    Text(
+                      work.title,
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 14),
+                    OutlinedButton(
+                      onPressed: () => _openArtist(work),
+                      child: const Text('查看作者作品'),
+                    ),
+                  ],
+                ),
+              ),
+            )
           : Padding(
               padding: const EdgeInsets.fromLTRB(16, 21, 16, 16),
               child: Column(
