@@ -43,6 +43,9 @@ class _FixtureSource implements PixivSource, LocalLibrary {
   var pagesNeedLogin = false;
   final pageRequests = <String>[];
   final scanned = <String>[];
+  PixivBookmark bookmarkValue = (owner: '302', id: null, visibility: null);
+  final bookmarkWrites = <PixivVisibility?>[];
+  var failBookmarkWrite = false;
 
   @override
   Future<List<LocalImage>> scanFolder(String directory) async {
@@ -125,6 +128,30 @@ class _FixtureSource implements PixivSource, LocalLibrary {
   }
 
   @override
+  Future<PixivBookmark> bookmark(PixivWork work) async {
+    if (loginState != PixivLoginStatus.signedIn) {
+      throw const PixivException('Pixiv 要求登录。', code: 'login_required');
+    }
+    return bookmarkValue;
+  }
+
+  @override
+  Future<PixivBookmark> setBookmark(
+    PixivWork work,
+    PixivBookmark expected,
+    PixivVisibility? visibility,
+  ) async {
+    bookmarkWrites.add(visibility);
+    if (failBookmarkWrite) throw const PixivException('收藏请求失败，请重试。');
+    expect(expected, bookmarkValue);
+    return bookmarkValue = (
+      owner: expected.owner,
+      id: visibility == null ? null : '801',
+      visibility: visibility,
+    );
+  }
+
+  @override
   Future<String> image(PixivImageRef image) async =>
       File('assets/pixure.png').absolute.path;
 
@@ -151,6 +178,104 @@ class _FixtureSource implements PixivSource, LocalLibrary {
 }
 
 void main() {
+  testWidgets('Artwork bookmarks update cached scopes and support retry', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1240, 750);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final source = _FixtureSource()..loginState = PixivLoginStatus.signedIn;
+    final olderBookmark = PixivWork(
+      id: '7890',
+      title: '下一页收藏',
+      author: '示例作者',
+      width: 500,
+      height: 650,
+      pageCount: 1,
+      cover: work.cover,
+    );
+    source.personalResponse = (kind, scope, page, owner) => (
+      owner: '302',
+      page: page,
+      entries: page == 2
+          ? [olderBookmark]
+          : source.bookmarkValue.visibility == scope
+          ? [work]
+          : [],
+      more: scope == PixivVisibility.public && page == 1,
+    );
+    await tester.pumpWidget(
+      PixureApp(
+        source: source,
+        localLibrary: source,
+        layouts: GalleryLayouts(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    Future<void> tap(String label) async {
+      await tester.tap(find.text(label).hitTestable());
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> openWork() async {
+      await tester.tap(find.byKey(const ValueKey('work-hit-12345')));
+      await tester.pump(kDoubleTapTimeout);
+      await tester.pumpAndSettle();
+      await tap('打开大图');
+    }
+
+    Future<void> back() async {
+      await tester.tap(find.byTooltip('返回图库'));
+      await tester.pumpAndSettle();
+    }
+
+    await tap('我的收藏');
+    await tap('私密');
+    await tap('公开');
+    expect(source.personalRequests, hasLength(2));
+    await tap('返回浏览');
+    await openWork();
+    await tap('收藏');
+    expect(find.text('公开收藏'), findsOneWidget);
+    await tap('私密收藏');
+    await back();
+    await tap('我的收藏');
+    expect(find.byKey(const ValueKey('work-hit-12345')), findsNothing);
+    await tap('私密');
+    expect(source.personalRequests, hasLength(2));
+    await openWork();
+    source.failBookmarkWrite = true;
+    await tap('已收藏 · 私密');
+    await tap('取消收藏');
+    expect(find.text('已收藏 · 私密'), findsOneWidget);
+    expect(find.text('收藏请求失败，请重试。'), findsOneWidget);
+    source.failBookmarkWrite = false;
+    await tap('已收藏 · 私密');
+    await tap('取消收藏');
+    expect(find.text('收藏请求失败，请重试。'), findsNothing);
+    await tap('收藏');
+    await tap('公开收藏');
+    await back();
+    expect(find.byKey(const ValueKey('work-hit-12345')), findsNothing);
+    await tap('公开');
+    expect(find.byKey(const ValueKey('work-hit-12345')), findsOneWidget);
+    expect(source.personalRequests, hasLength(2));
+    expect(source.bookmarkWrites, [
+      PixivVisibility.private,
+      null,
+      null,
+      PixivVisibility.public,
+    ]);
+    await tap('加载更多');
+    expect(source.personalRequests.skip(2).map((request) => request.$3), [
+      1,
+      2,
+    ]);
+    expect(find.byKey(const ValueKey('work-hit-7890')), findsOneWidget);
+  });
+
   testWidgets(
     'Personal tabs retain their positions and reauthenticate the exact page',
     (tester) async {

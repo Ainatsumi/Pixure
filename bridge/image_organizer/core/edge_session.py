@@ -71,7 +71,8 @@ def _debug_json(port: int, path: str):
 def _wait_for_tab(process: subprocess.Popen, port_file: Path) -> tuple[int, str]:
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
-        if process.poll() is not None:
+        # Edge can hand off startup to a browser process and exit successfully.
+        if process.poll() not in (None, 0):
             break
         try:
             port = int(port_file.read_text(encoding="ascii").splitlines()[0])

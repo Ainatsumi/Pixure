@@ -94,6 +94,11 @@ typedef PixivPersonalBatch = ({
   bool more,
 });
 typedef PixivArtwork = ({PixivWork work, List<PixivWork> pages});
+typedef PixivBookmark = ({
+  String owner,
+  String? id,
+  PixivVisibility? visibility,
+});
 typedef PixivDiscovery = ({PixivFeedKind kind, String query, String title});
 typedef PixivDownloadProgress = ({int done, int total, String? folder});
 typedef DownloadProgress = void Function(PixivDownloadProgress progress);
@@ -147,6 +152,12 @@ abstract interface class PixivSource {
   });
   Future<PixivWork> artwork(String reference);
   Future<PixivArtwork> details(PixivWork work);
+  Future<PixivBookmark> bookmark(PixivWork work);
+  Future<PixivBookmark> setBookmark(
+    PixivWork work,
+    PixivBookmark expected,
+    PixivVisibility? visibility,
+  );
   Future<String> image(PixivImageRef image);
   Future<String> download(
     PixivWork work, {

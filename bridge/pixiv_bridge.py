@@ -125,6 +125,21 @@ class Bridge:
             else:
                 rows = [{"id": item.id, "name": item.name, "avatar": item.avatar} for item in items]
             return {"owner": owner, "page": actual_page, "items": rows, "more": more}
+        if operation in ("bookmark", "setBookmark"):
+            work = request.get("work")
+            if not isinstance(work, str) or not re.fullmatch(_ID, work):
+                raise ValueError("无效的 Pixiv 作品 ID。")
+            if operation == "bookmark":
+                return self.gallery.bookmark(work)
+            owner, bookmark = request.get("owner"), request.get("bookmark")
+            visibility = request.get("visibility")
+            if (not isinstance(owner, str) or not re.fullmatch(_ID, owner)
+                    or visibility not in (None, "public", "private")
+                    or (visibility is None and (
+                        not isinstance(bookmark, str) or not re.fullmatch(_ID, bookmark)))
+                    or (visibility is not None and bookmark is not None)):
+                raise ValueError("无效的 Pixiv 收藏操作。")
+            return self.gallery.set_bookmark(work, owner, bookmark, visibility)
         if operation == "artwork":
             reference = request.get("reference")
             try:

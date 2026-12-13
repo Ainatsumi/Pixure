@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'bookmark_action.dart';
 import 'gallery_entry.dart';
 import 'gallery_image.dart';
 import 'gallery_layouts.dart';
@@ -61,6 +62,8 @@ class _PixivFeed {
   var page = 0;
   var loading = false;
   var more = false;
+  var bookmarkRevision = 0;
+  var bookmarkOffsetsChanged = false;
 }
 
 typedef _DownloadRequest = ({
@@ -74,6 +77,11 @@ typedef _DownloadTask = ({
   String? savedFolder,
   Object? error,
 });
+typedef _BookmarkChange = ({
+  PixivWork work,
+  PixivBookmark before,
+  PixivBookmark after,
+});
 
 class _GallerySession extends ChangeNotifier {
   final download = ValueNotifier<_DownloadTask?>(null);
@@ -84,6 +92,7 @@ class _GallerySession extends ChangeNotifier {
   var loggingIn = false;
   String? personalOwner;
   var personalVerified = false;
+  _BookmarkChange? bookmarkChange;
   var _disposed = false;
 
   void update(VoidCallback change) {
@@ -127,6 +136,7 @@ class _GalleryHomeState extends State<GalleryHome> {
     },
   };
   final _personalVisibility = <PixivFeedKind, PixivVisibility>{};
+  _BookmarkChange? _seenBookmarkChange;
   late _PixivFeed _ranking = _daily;
   late _PixivFeed _browseFeed = _daily;
   late _PixivFeed _feed;
@@ -191,7 +201,38 @@ class _GalleryHomeState extends State<GalleryHome> {
     if (widget._sharedSession == null) unawaited(_checkLogin());
   }
 
-  void _sessionChanged() => setState(() {});
+  void _sessionChanged() {
+    setState(() {
+      final change = _session.bookmarkChange;
+      if (change == null || identical(change, _seenBookmarkChange)) return;
+      _seenBookmarkChange = change;
+      if (_related || _session.personalOwner != change.before.owner) return;
+      if (change.after.owner != change.before.owner) {
+        _resetPersonalFeeds();
+        _session.personalVerified = false;
+        _session.loginCheckId++;
+        return;
+      }
+      if (change.before.visibility == change.after.visibility) return;
+      for (final scope in {
+        change.before.visibility,
+        change.after.visibility,
+      }.nonNulls) {
+        final feed = _personalFeeds[(PixivFeedKind.bookmarks, scope)]!;
+        feed.bookmarkRevision++;
+        if (feed.page == 0) continue;
+        feed.bookmarkOffsetsChanged = true;
+        feed.entries = [
+          if (change.after.visibility == scope) change.work,
+          ...feed.entries.where((entry) => entry.id != change.work.id),
+        ];
+        if (change.after.visibility != scope &&
+            feed.selected?.id == change.work.id) {
+          feed.selected = null;
+        }
+      }
+    });
+  }
 
   @override
   void dispose() {
@@ -284,19 +325,22 @@ class _GalleryHomeState extends State<GalleryHome> {
   Future<void> _load(_PixivFeed feed, {int page = 1}) async {
     if (_loggingIn || feed.loading) return;
     final loginCheck = _session.loginCheckId;
+    final revision = feed.bookmarkRevision;
+    final rebuild = feed.bookmarkOffsetsChanged;
     setState(() {
       feed.loading = true;
       feed.failure = null;
     });
     try {
       final personal = feed.kind.isPersonal
-          ? await widget.source.personal(
-              feed.kind,
-              feed.visibility,
-              page,
-              expectedOwner: _session.personalOwner,
-            )
+          ? await _loadPersonal(feed, page, rebuild, revision, loginCheck)
           : null;
+      if (!mounted ||
+          (feed.kind.isPersonal &&
+              (loginCheck != _session.loginCheckId ||
+                  revision != feed.bookmarkRevision))) {
+        return;
+      }
       final online = personal == null
           ? await widget.source.works(feed.query, page, kind: feed.kind)
           : null;
@@ -308,7 +352,7 @@ class _GalleryHomeState extends State<GalleryHome> {
       final ownerChanged =
           personal != null && _session.personalOwner != personal.owner;
       final unique = <String, GalleryEntry>{
-        if (actualPage > 1 && !ownerChanged)
+        if (actualPage > 1 && !ownerChanged && !rebuild)
           for (final entry in feed.entries) entry.id: entry,
         for (final entry in personal?.entries ?? online!.works) entry.id: entry,
       };
@@ -318,6 +362,7 @@ class _GalleryHomeState extends State<GalleryHome> {
         feed.selected = unique[feed.selected?.id];
         feed.more = personal?.more ?? online!.more;
         feed.page = actualPage;
+        feed.bookmarkOffsetsChanged = false;
       });
       if (personal != null) {
         _session.update(() {
@@ -329,7 +374,9 @@ class _GalleryHomeState extends State<GalleryHome> {
       }
     } catch (error) {
       if (!mounted ||
-          (feed.kind.isPersonal && loginCheck != _session.loginCheckId)) {
+          (feed.kind.isPersonal &&
+              (loginCheck != _session.loginCheckId ||
+                  revision != feed.bookmarkRevision))) {
         return;
       }
       if ((identical(feed, _feed) ||
@@ -347,6 +394,45 @@ class _GalleryHomeState extends State<GalleryHome> {
     }
   }
 
+  Future<PixivPersonalBatch> _loadPersonal(
+    _PixivFeed feed,
+    int page,
+    bool rebuild,
+    int revision,
+    int loginCheck,
+  ) async {
+    final owner = _session.personalOwner;
+    var batch = await widget.source.personal(
+      feed.kind,
+      feed.visibility,
+      rebuild ? 1 : page,
+      expectedOwner: owner,
+    );
+    if (!rebuild || batch.owner != owner) return batch;
+    // Mutations move the server's offsets. Reload the prefix before appending.
+    final entries = [...batch.entries];
+    while (mounted &&
+        loginCheck == _session.loginCheckId &&
+        revision == feed.bookmarkRevision &&
+        batch.page < page &&
+        batch.more) {
+      batch = await widget.source.personal(
+        feed.kind,
+        feed.visibility,
+        batch.page + 1,
+        expectedOwner: owner,
+      );
+      if (batch.owner != owner) return batch;
+      entries.addAll(batch.entries);
+    }
+    return (
+      owner: batch.owner,
+      page: batch.page,
+      entries: entries,
+      more: batch.more,
+    );
+  }
+
   void _resetPersonalFeeds() {
     for (final feed in _personalFeeds.values) {
       final previous = feed.scroll;
@@ -357,6 +443,7 @@ class _GalleryHomeState extends State<GalleryHome> {
       feed.failure = null;
       feed.more = false;
       feed.page = 0;
+      feed.bookmarkOffsetsChanged = false;
     }
   }
 
@@ -839,6 +926,20 @@ class _GalleryHomeState extends State<GalleryHome> {
         },
         buildAction: (page, count) =>
             _entryAction(work, pageIndex: page, pageCount: count),
+        bookmarkAction: work is PixivWork
+            ? (details) => BookmarkAction(
+                work: details,
+                source: widget.source,
+                onLogin: _openLogin,
+                onChanged: (before, after) => _session.update(
+                  () => _session.bookmarkChange = (
+                    work: details,
+                    before: before,
+                    after: after,
+                  ),
+                ),
+              )
+            : null,
         status: _downloadStatus(),
         onReauthenticate: work is PixivWork ? _openLogin : null,
         onDiscover: work is PixivWork ? _browseRelated : null,
@@ -879,7 +980,7 @@ class _GalleryHomeState extends State<GalleryHome> {
   void _resumePersonalAfterNavigation() {
     if (mounted &&
         _isPersonal &&
-        !_session.personalVerified &&
+        (_feed.page == 0 || !_session.personalVerified) &&
         _session.loginStatus == PixivLoginStatus.signedIn) {
       _showPersonal(_feed.kind, _feed.visibility);
     }

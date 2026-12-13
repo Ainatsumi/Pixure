@@ -119,11 +119,30 @@ class PixivGallery:
             yield browser
 
     @staticmethod
-    def _list_json(browser, path):
+    def _list_json(browser, path, *, bookmark_post=None, fresh=False):
         result = browser.evaluate(
-            """(async (path) => {
+            """(async (path, post, fresh) => {
+                    const options = {signal: AbortSignal.timeout(7000)};
+                    if (fresh) options.cache = "no-store";
+                    if (post) {
+                        const meta = document.querySelector('meta[name="global-data"]');
+                        const next = document.getElementById("__NEXT_DATA__");
+                        let token;
+                        try { token = JSON.parse(meta?.content || "{}").token; } catch {}
+                        if (!token) {
+                            try {
+                                const state = JSON.parse(next.textContent).props.pageProps.serverSerializedPreloadedState;
+                                token = JSON.parse(state).api.token;
+                            } catch {}
+                        }
+                        if (typeof token !== "string" || !token) return {missingToken: true};
+                        options.method = "POST";
+                        options.mode = "same-origin";
+                        options.headers = {"Content-Type": post[0], "X-CSRF-TOKEN": token};
+                        options.body = post[1];
+                    }
                     try {
-                        const response = await fetch(path, {signal: AbortSignal.timeout(7000)});
+                        const response = await fetch(path, options);
                         if (response.redirected) {
                             const target = new URL(response.url);
                             if (target.origin !== location.origin || target.pathname === "/login.php")
@@ -135,7 +154,7 @@ class PixivGallery:
                     } catch {
                         return {network: true};
                     }
-            })(%s)""" % json.dumps(path)
+            })(%s, %s, %s)""" % (json.dumps(path), json.dumps(bookmark_post), json.dumps(fresh))
         )
         if not isinstance(result, dict) or result.get("network"):
             raise OSError("Pixiv 请求超时或连接中断。")
@@ -143,7 +162,11 @@ class PixivGallery:
             raise OSError("Pixiv 请求过于频繁，请稍后重试。")
         if result.get("status") == 401 or is_login_page(result.get("redirect")):
             raise PixivLoginRequired()
+        if result.get("missingToken"):
+            raise OSError("无法获取 Pixiv 收藏凭据，请重试或使用 Edge 重新登录。")
         if result.get("status") or result.get("error") or result.get("redirect"):
+            if bookmark_post is not None:
+                raise OSError("Pixiv 未接受收藏操作，请检查登录状态后重试。")
             raise OSError("无法读取 Pixiv 列表，请检查访问权限。")
         return result
 
@@ -208,6 +231,52 @@ class PixivGallery:
             raise OSError("Pixiv 返回的账号列表不完整，请重试。")
         items = self._list_items(rows) if bookmarks else self._artists(rows)
         return owner, page, items, bool(rows) and offset + len(rows) < total
+
+    def _bookmark_state(self, browser, owner, work):
+        body = self._list_json(browser, f"/ajax/illust/{work}", fresh=True).get("body")
+        if not isinstance(body, dict) or "bookmarkData" not in body:
+            raise OSError("Pixiv 返回的收藏状态不完整，请重试。")
+        bookmark = body["bookmarkData"]
+        if bookmark is None:
+            return {"owner": owner, "id": None, "visibility": None}
+        if isinstance(bookmark, dict):
+            identifier = str(bookmark.get("id") or "")
+            private = bookmark.get("private")
+            if re.fullmatch(_ID, identifier) and type(private) is bool:
+                return {"owner": owner, "id": identifier, "visibility": "private" if private else "public"}
+        raise OSError("Pixiv 返回的收藏状态不完整，请重试。")
+
+    def bookmark(self, work):
+        with self._list_tab("/bookmark.php") as browser:
+            return self._bookmark_state(browser, self._own_user(browser), work)
+
+    def set_bookmark(self, work, expected_owner, expected_id, visibility):
+        with self._list_tab("/bookmark.php") as browser:
+            owner = self._own_user(browser)
+            if owner != expected_owner:
+                raise ValueError("Pixiv 账号已切换，请重新读取收藏状态。")
+            current = self._bookmark_state(browser, owner, work)
+            if current["visibility"] == visibility or current["id"] != expected_id:
+                return current
+            if visibility is None:
+                action = "delete"
+                post = ("application/x-www-form-urlencoded", urlencode({"bookmark_id": expected_id}))
+            else:
+                action = "add"
+                post = ("application/json", json.dumps({
+                    "illust_id": int(work), "restrict": int(visibility == "private"), "tags": [], "comment": "",
+                }))
+            try:
+                self._list_json(browser, f"/ajax/illusts/bookmarks/{action}", bookmark_post=post)
+            except PixivLoginRequired:
+                raise
+            except OSError:
+                # A connection can fail after Pixiv has already applied the POST.
+                reconciled = self._bookmark_state(browser, owner, work)
+                if reconciled["visibility"] != visibility:
+                    raise
+                return reconciled
+            return self._bookmark_state(browser, owner, work)
 
     @staticmethod
     def _artists(rows):

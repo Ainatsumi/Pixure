@@ -115,6 +115,37 @@ class PythonPixiv implements PixivSource, LocalLibrary {
     );
   }
 
+  PixivBookmark _bookmarkFromWire(Json result) {
+    final scope = result['visibility'] as String?;
+    return (
+      owner: result['owner'] as String,
+      id: result['id'] as String?,
+      visibility: scope == null ? null : PixivVisibility.values.byName(scope),
+    );
+  }
+
+  @override
+  Future<PixivBookmark> bookmark(PixivWork work) async => _bookmarkFromWire(
+    await _request('bookmark', arguments: {'work': work.id}) as Json,
+  );
+
+  @override
+  Future<PixivBookmark> setBookmark(
+    PixivWork work,
+    PixivBookmark expected,
+    PixivVisibility? visibility,
+  ) async => _bookmarkFromWire(
+    await _request(
+      'setBookmark',
+      arguments: {
+        'work': work.id,
+        'owner': expected.owner,
+        'bookmark': expected.id,
+        'visibility': visibility?.name,
+      },
+    ) as Json,
+  );
+
   @override
   Future<String> image(PixivImageRef image) {
     final prior = _images.remove(image);
