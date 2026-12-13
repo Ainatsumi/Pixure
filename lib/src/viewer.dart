@@ -18,6 +18,8 @@ class ArtworkViewer extends StatefulWidget {
     required this.loadPages,
     required this.buildAction,
     required this.status,
+    this.initialPage = 0,
+    this.onViewed,
     this.bookmarkAction,
     this.onReauthenticate,
     this.onDiscover,
@@ -28,6 +30,8 @@ class ArtworkViewer extends StatefulWidget {
   final Future<ArtworkViewContent> Function() loadPages;
   final Widget Function(int page, int count) buildAction;
   final Widget status;
+  final int initialPage;
+  final void Function(PixivWork, int)? onViewed;
   final Widget Function(PixivWork work)? bookmarkAction;
   final Future<bool> Function()? onReauthenticate;
   final ValueChanged<PixivDiscovery>? onDiscover;
@@ -38,8 +42,8 @@ class ArtworkViewer extends StatefulWidget {
 
 class _ArtworkViewerState extends State<ArtworkViewer> {
   static const _thumbnailExtent = 68.0;
-  final _controller = PageController();
-  final _thumbnails = ScrollController();
+  PageController? _controller;
+  late final ScrollController _thumbnails;
   late Future<ArtworkViewContent> _pages;
   var _page = 0;
   var _reauthenticating = false;
@@ -47,25 +51,47 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
   @override
   void initState() {
     super.initState();
-    _pages = widget.loadPages();
+    _pages = _loadPages();
+  }
+
+  Future<ArtworkViewContent> _loadPages() async {
+    final content = await widget.loadPages();
+    if (mounted && content.pictures.isNotEmpty) {
+      _page = widget.initialPage.clamp(0, content.pictures.length - 1);
+      _controller = PageController(initialPage: _page);
+      _thumbnails = ScrollController(
+        initialScrollOffset: _page * _thumbnailExtent,
+      );
+      if (content.details case final PixivWork work) {
+        widget.onViewed?.call(work, _page);
+      }
+    }
+    return content;
   }
 
   @override
   void dispose() {
-    _controller.dispose();
-    _thumbnails.dispose();
+    if (_controller case final controller?) {
+      controller.dispose();
+      _thumbnails.dispose();
+    }
     super.dispose();
   }
 
   void _step(int delta, int count) {
     final next = _page + delta;
-    if (_controller.hasClients && next >= 0 && next < count) {
-      _controller.jumpToPage(next);
+    final controller = _controller;
+    if (controller != null &&
+        controller.hasClients &&
+        next >= 0 &&
+        next < count) {
+      controller.jumpToPage(next);
     }
   }
 
-  void _pageChanged(int page) {
+  void _pageChanged(int page, PixivWork? work) {
     setState(() => _page = page);
+    if (work != null) widget.onViewed?.call(work, page);
     if (!_thumbnails.hasClients) return;
     final position = _thumbnails.position;
     final left = page * _thumbnailExtent;
@@ -121,7 +147,7 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
                           ),
                           clipBehavior: Clip.antiAlias,
                           child: InkWell(
-                            onTap: () => _controller.jumpToPage(index),
+                            onTap: () => _controller!.jumpToPage(index),
                             child: Stack(
                               fit: StackFit.expand,
                               children: [
@@ -173,7 +199,7 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
     if (!mounted) return;
     setState(() {
       _reauthenticating = false;
-      if (signedIn) _pages = widget.loadPages();
+      if (signedIn) _pages = _loadPages();
     });
   }
 
@@ -195,7 +221,7 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
             )
           else
             TextButton(
-              onPressed: () => setState(() => _pages = widget.loadPages()),
+              onPressed: () => setState(() => _pages = _loadPages()),
               child: const Text('重试'),
             ),
         ],
@@ -283,7 +309,8 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
                           ? PageView.builder(
                               controller: _controller,
                               physics: const NeverScrollableScrollPhysics(),
-                              onPageChanged: _pageChanged,
+                              onPageChanged: (page) =>
+                                  _pageChanged(page, details),
                               itemCount: pages.length,
                               itemBuilder: (context, index) => Padding(
                                 padding: const EdgeInsets.fromLTRB(

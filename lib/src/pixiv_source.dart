@@ -54,6 +54,17 @@ class PixivWork extends GalleryEntry {
   final PixivImageRef cover;
   final String thumbnailUrl;
 
+  Json toHistoryJson() => {
+    'id': id,
+    'title': title,
+    'author': author,
+    'width': width,
+    'height': height,
+    'pageCount': pageCount,
+    'cover': {'url': cover.url, 'fallback': cover.fallback},
+    'thumbnail': thumbnailUrl,
+  };
+
   PixivImageRef get thumbnail =>
       thumbnailUrl.isEmpty ? cover : (url: thumbnailUrl, fallback: cover.url);
 
@@ -110,7 +121,8 @@ enum PixivFeedKind {
   author,
   tag,
   bookmarks,
-  following;
+  following,
+  history;
 
   bool get isPersonal => this == bookmarks || this == following;
 }

@@ -10,6 +10,7 @@ import 'gallery_entry.dart';
 import 'gallery_image.dart';
 import 'gallery_layouts.dart';
 import 'local_library.dart';
+import 'pixiv_history.dart';
 import 'pixiv_source.dart';
 import 'viewer.dart';
 
@@ -18,6 +19,7 @@ class GalleryHome extends StatefulWidget {
     required this.source,
     required this.localLibrary,
     required this.layouts,
+    this.history,
     super.key,
   }) : _discovery = null,
        _sharedSession = null,
@@ -30,11 +32,12 @@ class GalleryHome extends StatefulWidget {
     required this.source,
     required this.localLibrary,
     required this.layouts,
-  });
+  }) : history = null;
 
   final PixivSource source;
   final LocalLibrary localLibrary;
   final GalleryLayouts layouts;
+  final PixivHistory? history;
   final PixivDiscovery? _discovery;
   final _GallerySession? _sharedSession;
   final String? _returnLabel;
@@ -84,6 +87,9 @@ typedef _BookmarkChange = ({
 });
 
 class _GallerySession extends ChangeNotifier {
+  _GallerySession(this.history);
+
+  final PixivHistory history;
   final download = ValueNotifier<_DownloadTask?>(null);
   String? directory;
   PixivLoginStatus? loginStatus;
@@ -118,9 +124,16 @@ class _GalleryHomeState extends State<GalleryHome> {
   final _search = TextEditingController();
   final _searchFocus = FocusNode();
   final _localScroll = ScrollController();
-  late final _session = widget._sharedSession ?? _GallerySession();
+  late final _session =
+      widget._sharedSession ??
+      _GallerySession(widget.history ?? PixivHistory());
   final _daily = _PixivFeed(PixivFeedKind.daily, 'Pixiv 日榜');
   final _weekly = _PixivFeed(PixivFeedKind.weekly, 'Pixiv 周榜');
+  final _history = _PixivFeed(PixivFeedKind.history, '最近浏览');
+  List<PixivVisit> _seenHistory = const [];
+  late _PixivFeed _beforeHistory;
+  var _openedHistory = false;
+  var _clearingHistory = false;
   final _personalFeeds = {
     for (final visibility in PixivVisibility.values) ...{
       (PixivFeedKind.bookmarks, visibility): _PixivFeed(
@@ -176,6 +189,7 @@ class _GalleryHomeState extends State<GalleryHome> {
 
   bool get _isLocal => _source == GallerySource.local;
   bool get _isPersonal => !_isLocal && _feed.kind.isPersonal;
+  bool get _isHistory => !_isLocal && identical(_feed, _history);
   bool get _showPersonalContent => !_isPersonal || _session.personalVerified;
   bool get _masonry => widget.layouts.masonry(_source);
   List<GalleryEntry> get _entries => _isLocal
@@ -197,12 +211,14 @@ class _GalleryHomeState extends State<GalleryHome> {
         ? _daily
         : _PixivFeed(discovery.kind, discovery.title, query: discovery.query);
     _session.addListener(_sessionChanged);
+    if (!_related) _syncHistory();
     unawaited(_load(_feed));
     if (widget._sharedSession == null) unawaited(_checkLogin());
   }
 
   void _sessionChanged() {
     setState(() {
+      if (!_related) _syncHistory();
       final change = _session.bookmarkChange;
       if (change == null || identical(change, _seenBookmarkChange)) return;
       _seenBookmarkChange = change;
@@ -234,6 +250,17 @@ class _GalleryHomeState extends State<GalleryHome> {
     });
   }
 
+  void _syncHistory() {
+    final visits = _session.history.entries;
+    if (identical(visits, _seenHistory)) return;
+    _seenHistory = visits;
+    final selectedId = _history.selected?.id;
+    _history.entries = [for (final visit in visits) visit.work];
+    _history.selected = _history.entries
+        .where((entry) => entry.id == selectedId)
+        .firstOrNull;
+  }
+
   @override
   void dispose() {
     _session.removeListener(_sessionChanged);
@@ -245,6 +272,7 @@ class _GalleryHomeState extends State<GalleryHome> {
     _searchFocus.dispose();
     _daily.scroll.dispose();
     _weekly.scroll.dispose();
+    _history.scroll.dispose();
     _lastSearch?.scroll.dispose();
     for (final feed in _personalFeeds.values) {
       feed.scroll.dispose();
@@ -305,6 +333,7 @@ class _GalleryHomeState extends State<GalleryHome> {
   }
 
   void _refresh() {
+    if (_isHistory) return;
     if (!_isLocal) {
       unawaited(_load(_feed));
     } else if (_localRoot case final String folder when !_localLoading) {
@@ -451,9 +480,67 @@ class _GalleryHomeState extends State<GalleryHome> {
     _search.text = feed.kind == PixivFeedKind.search ? feed.query : '';
     setState(() {
       _feed = feed;
-      if (!feed.kind.isPersonal) _browseFeed = feed;
+      if (!feed.kind.isPersonal && feed != _history) _browseFeed = feed;
       _artworkLookup = null;
     });
+  }
+
+  void _showHistory() {
+    if (_isHistory) return;
+    _openedHistory = true;
+    _beforeHistory = _feed;
+    _showFeed(_history);
+  }
+
+  void _leaveHistory() {
+    final prior = _beforeHistory;
+    if (prior.kind.isPersonal) {
+      _showPersonal(prior.kind, prior.visibility);
+    } else {
+      _showFeed(prior);
+    }
+  }
+
+  Future<void> _clearHistory() async {
+    final clear = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('清空最近浏览？'),
+        content: const Text('浏览记录和续看页码将从这台电脑上移除。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('清空'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || clear != true) return;
+    setState(() => _clearingHistory = true);
+    final saving = _session.history.clear();
+    _session.update(() {});
+    try {
+      await saving;
+    } on FileSystemException {
+      _session.update(() {});
+      if (mounted) _notice('无法清空最近浏览，请重试。');
+    } finally {
+      if (mounted) setState(() => _clearingHistory = false);
+    }
+  }
+
+  Future<void> _recordVisit(PixivWork work, int page) async {
+    final saved = _session.history.record(work, page);
+    _session.update(() {});
+    try {
+      await saved;
+    } on FileSystemException {
+      if (mounted) _notice('无法保存浏览记录，请检查应用数据目录。');
+    }
   }
 
   void _showPersonal(PixivFeedKind kind, [PixivVisibility? visibility]) {
@@ -894,10 +981,15 @@ class _GalleryHomeState extends State<GalleryHome> {
   void _open(GalleryEntry work, {bool select = true}) {
     if (_artworkLookup != null) setState(() => _artworkLookup = null);
     if (select) _select(work);
+    final initialPage = _isHistory
+        ? _session.history.lastPage(work.id) ?? 0
+        : 0;
     final route = MaterialPageRoute<void>(
       settings: RouteSettings(arguments: work),
       builder: (context) => ArtworkViewer(
         work: work,
+        initialPage: initialPage,
+        onViewed: (work, page) => unawaited(_recordVisit(work, page)),
         loadPages: () async {
           if (work is PixivWork) {
             try {
@@ -1244,6 +1336,13 @@ class _GalleryHomeState extends State<GalleryHome> {
               selectedIcon: const Icon(Icons.view_sidebar_rounded),
             ),
             if (!_isLocal) ...[
+              if (!_related)
+                IconButton(
+                  onPressed: _loggingIn ? null : _showHistory,
+                  isSelected: _isHistory,
+                  tooltip: '最近浏览',
+                  icon: const Icon(Icons.history_rounded),
+                ),
               IconButton(
                 onPressed: _loggingIn ? null : _editDirectory,
                 tooltip: '原图保存位置',
@@ -1301,6 +1400,8 @@ class _GalleryHomeState extends State<GalleryHome> {
                   icon: const Icon(Icons.folder_open_outlined),
                   label: const Text('打开文件夹'),
                 )
+              else if (_isHistory)
+                TextButton(onPressed: _leaveHistory, child: const Text('返回浏览'))
               else if (_isPersonal) ...[
                 TextButton(
                   onPressed: () => _showFeed(_browseFeed),
@@ -1380,21 +1481,30 @@ class _GalleryHomeState extends State<GalleryHome> {
                 ),
                 _feedRetryButton(_feed, failure.error, failure.page),
               ],
-              IconButton(
-                tooltip: '刷新',
-                onPressed:
-                    (_isLocal
-                        ? _localLoading || localRoot == null
-                        : _loggingIn || _feed.loading)
-                    ? null
-                    : _refresh,
-                icon: !_isLocal && _feed.loading
-                    ? const SizedBox.square(
-                        dimension: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.refresh_rounded),
-              ),
+              if (_isHistory)
+                IconButton(
+                  tooltip: '清空最近浏览',
+                  onPressed: entries.isEmpty || _clearingHistory
+                      ? null
+                      : _clearHistory,
+                  icon: const Icon(Icons.delete_outline_rounded),
+                )
+              else
+                IconButton(
+                  tooltip: '刷新',
+                  onPressed:
+                      (_isLocal
+                          ? _localLoading || localRoot == null
+                          : _loggingIn || _feed.loading)
+                      ? null
+                      : _refresh,
+                  icon: !_isLocal && _feed.loading
+                      ? const SizedBox.square(
+                          dimension: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.refresh_rounded),
+                ),
             ],
           ),
         ),
@@ -1410,7 +1520,13 @@ class _GalleryHomeState extends State<GalleryHome> {
 
   Widget _galleryViews() {
     if (_related) return _galleryView(_feed);
-    final feeds = [_daily, _weekly, ?_lastSearch, ..._personalFeeds.values];
+    final feeds = [
+      _daily,
+      _weekly,
+      ?_lastSearch,
+      if (_openedHistory) _history,
+      ..._personalFeeds.values,
+    ];
     final masked = !_showPersonalContent && _feed.entries.isNotEmpty;
     Widget panel(_PixivFeed? feed) {
       final visible = _isLocal
@@ -1470,6 +1586,9 @@ class _GalleryHomeState extends State<GalleryHome> {
             entries[index],
             masonry: masonry,
             selected: selected?.id == entries[index].id,
+            lastPage: feed == _history
+                ? _session.history.lastPage(entries[index].id)
+                : null,
           );
           return CustomScrollView(
             key: feed == null ? PageStorageKey(_localRoot) : null,
@@ -1568,6 +1687,8 @@ class _GalleryHomeState extends State<GalleryHome> {
         ? '暂无${feed.visibility.label}收藏'
         : feed.kind == PixivFeedKind.following
         ? '暂无${feed.visibility.label}关注'
+        : feed.kind == PixivFeedKind.history
+        ? '打开 Pixiv 作品后会显示在这里'
         : '没有找到作品';
     return Padding(
       padding: const EdgeInsets.all(24),
@@ -1642,6 +1763,7 @@ class _GalleryHomeState extends State<GalleryHome> {
     GalleryEntry work, {
     required bool masonry,
     required bool selected,
+    int? lastPage,
   }) {
     final palette = Theme.of(context).colorScheme;
     final shape = RoundedRectangleBorder(
@@ -1678,7 +1800,9 @@ class _GalleryHomeState extends State<GalleryHome> {
                     borderRadius: BorderRadius.circular(8),
                   ),
                   child: Text(
-                    '${work.pageCount} 页',
+                    lastPage == null
+                        ? '${work.pageCount} 页'
+                        : '续看 ${lastPage + 1} / ${work.pageCount}',
                     style: const TextStyle(fontSize: 11, color: Colors.white),
                   ),
                 ),

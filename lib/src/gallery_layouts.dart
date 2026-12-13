@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'app_storage.dart';
+
 enum GallerySource { pixiv, local }
 
 class GalleryLayouts {
@@ -12,15 +14,7 @@ class GalleryLayouts {
   Future<void> _writing = Future.value();
 
   static Future<GalleryLayouts> load() async {
-    final environment = Platform.environment;
-    final customHome = environment['IMAGE_ORGANIZER_HOME'];
-    final localData = environment['LOCALAPPDATA'];
-    final home = customHome != null && customHome.isNotEmpty
-        ? customHome
-        : localData != null
-        ? '$localData/ImageOrganizer'
-        : '${Directory.systemTemp.path}/Pixure';
-    final file = File('$home/pixure_flutter/layouts.json');
+    final file = appStateFile('layouts.json');
     final layouts = GalleryLayouts._persistent(file);
     try {
       final data = jsonDecode(await file.readAsString());
@@ -48,18 +42,7 @@ class GalleryLayouts {
     final data = jsonEncode(
       _masonry.map((source, value) => MapEntry(source.name, value)),
     );
-    final write = _writing.then((_) async {
-      await file.parent.create(recursive: true);
-      final staging = await file.parent.createTemp('.layouts-');
-      final saved = File('${staging.path}/layouts.json');
-      try {
-        await saved.writeAsString(data, flush: true);
-        await saved.rename(file.path);
-      } finally {
-        if (await saved.exists()) await saved.delete();
-        await staging.delete();
-      }
-    });
+    final write = _writing.then((_) => replaceStateFile(file, data));
     _writing = write.catchError((Object _) {});
     return write;
   }

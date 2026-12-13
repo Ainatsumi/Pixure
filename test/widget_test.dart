@@ -10,6 +10,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:pixure/main.dart';
 import 'package:pixure/src/gallery_layouts.dart';
 import 'package:pixure/src/local_library.dart';
+import 'package:pixure/src/pixiv_history.dart';
 import 'package:pixure/src/pixiv_source.dart';
 
 const work = PixivWork(
@@ -178,6 +179,70 @@ class _FixtureSource implements PixivSource, LocalLibrary {
 }
 
 void main() {
+  testWidgets('History reopens the last page in the shared gallery', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1240, 750);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final history = PixivHistory();
+    final source = _FixtureSource();
+    await tester.pumpWidget(
+      PixureApp(
+        source: source,
+        localLibrary: source,
+        layouts: GalleryLayouts(),
+        history: history,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    Future<void> openWork() async {
+      await tester.tap(
+        find.byKey(const ValueKey('work-hit-12345')).hitTestable(),
+      );
+      await tester.pump(kDoubleTapTimeout);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('打开大图').hitTestable());
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> click(String tooltip) async {
+      await tester.tap(find.byTooltip(tooltip).hitTestable());
+      await tester.pumpAndSettle();
+    }
+
+    await openWork();
+    await click('下一页');
+    await click('下一页');
+    expect(find.text('3 / 3'), findsOneWidget);
+    expect(history.lastPage(work.id), 2);
+    await click('返回图库');
+    await click('最近浏览');
+    expect(find.text('续看 3 / 3'), findsOneWidget);
+    await openWork();
+    expect(find.text('3 / 3'), findsOneWidget);
+    await click('返回图库');
+
+    await click('清空最近浏览');
+    await tester.tap(find.text('取消').hitTestable());
+    await tester.pumpAndSettle();
+    expect(find.text('续看 3 / 3'), findsOneWidget);
+    await click('清空最近浏览');
+    await tester.tap(find.text('清空').hitTestable());
+    await tester.pumpAndSettle();
+    expect(history.entries, isEmpty);
+    expect(find.text('打开 Pixiv 作品后会显示在这里').hitTestable(), findsOneWidget);
+    await tester.tap(find.text('返回浏览').hitTestable());
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('work-hit-12345')).hitTestable(),
+      findsOneWidget,
+    );
+    expect(source.requests, [('', 1)]);
+  });
+
   testWidgets('Artwork bookmarks update cached scopes and support retry', (
     tester,
   ) async {

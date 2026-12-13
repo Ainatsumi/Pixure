@@ -3,13 +3,22 @@ import 'package:material_ui/material_ui.dart';
 import 'src/gallery.dart';
 import 'src/gallery_layouts.dart';
 import 'src/local_library.dart';
+import 'src/pixiv_history.dart';
 import 'src/pixiv_source.dart';
 import 'src/python_pixiv.dart';
 
 Future<void> main() async {
   final bridge = PythonPixiv();
   final layouts = await GalleryLayouts.load();
-  runApp(PixureApp(source: bridge, localLibrary: bridge, layouts: layouts));
+  final history = await PixivHistory.load();
+  runApp(
+    PixureApp(
+      source: bridge,
+      localLibrary: bridge,
+      layouts: layouts,
+      history: history,
+    ),
+  );
 }
 
 class PixureApp extends StatelessWidget {
@@ -17,12 +26,14 @@ class PixureApp extends StatelessWidget {
     required this.source,
     required this.localLibrary,
     required this.layouts,
+    this.history,
     super.key,
   });
 
   final PixivSource source;
   final LocalLibrary localLibrary;
   final GalleryLayouts layouts;
+  final PixivHistory? history;
 
   @override
   Widget build(BuildContext context) {
@@ -61,6 +72,7 @@ class PixureApp extends StatelessWidget {
         source: source,
         localLibrary: localLibrary,
         layouts: layouts,
+        history: history,
       ),
     );
   }
