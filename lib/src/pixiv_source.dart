@@ -115,8 +115,17 @@ typedef PixivDownloadProgress = ({int done, int total, String? folder});
 typedef DownloadProgress = void Function(PixivDownloadProgress progress);
 
 enum PixivFeedKind {
-  daily,
-  weekly,
+  daily('日榜'),
+  weekly('周榜'),
+  monthly('月榜'),
+  rookie('新人榜'),
+  original('原创榜'),
+  male('男性向'),
+  female('女性向'),
+  dailyR18('R-18 日榜', 'daily_r18'),
+  weeklyR18('R-18 周榜', 'weekly_r18'),
+  maleR18('R-18 男性向', 'male_r18'),
+  femaleR18('R-18 女性向', 'female_r18'),
   search,
   author,
   tag,
@@ -124,7 +133,14 @@ enum PixivFeedKind {
   following,
   history;
 
+  const PixivFeedKind([this.rankingLabel, this._restrictedMode]);
+
+  final String? rankingLabel;
+  final String? _restrictedMode;
+  String get wireName => _restrictedMode ?? name;
+  bool get isAgeRestricted => _restrictedMode != null;
   bool get isPersonal => this == bookmarks || this == following;
+  bool get needsAccount => isPersonal || isAgeRestricted;
 }
 
 enum PixivVisibility {
@@ -186,6 +202,7 @@ class PixivException implements Exception {
   final String message;
   final String? code;
   bool get requiresLogin => code == 'login_required';
+  bool get rankingRestricted => code == 'ranking_restricted';
 
   @override
   String toString() => message;

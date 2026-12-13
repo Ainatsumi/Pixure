@@ -55,7 +55,7 @@ class PythonPixiv implements PixivSource, LocalLibrary {
   }) async {
     final result = await _request(
       'works',
-      arguments: {'query': query, 'page': page, 'kind': kind.name},
+      arguments: {'query': query, 'page': page, 'kind': kind.wireName},
     ) as Json;
     return (
       works: (result['items'] as List)

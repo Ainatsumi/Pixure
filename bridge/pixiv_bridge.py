@@ -20,7 +20,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from image_organizer.config import default_home
 from image_organizer.core.library import scan_folder
 from image_organizer.core.pixiv import PixivLoginRequired, _ID, artwork_id
-from image_organizer.core.pixiv_gallery import PixivGallery, PixivItem, _image_url
+from image_organizer.core.pixiv_gallery import (
+    RANKING_MODES, PixivGallery, PixivItem, PixivRankingRestricted, _image_url,
+)
 
 
 class InvalidArtworkReference(ValueError):
@@ -67,6 +69,8 @@ class Bridge:
             self.send({"id": request_id, "error": str(error), "code": "exists"})
         except PixivLoginRequired as error:
             self.send({"id": request_id, "error": str(error), "code": "login_required"})
+        except PixivRankingRestricted as error:
+            self.send({"id": request_id, "error": str(error), "code": "ranking_restricted"})
         except InvalidArtworkReference as error:
             self.send({"id": request_id, "error": str(error), "code": "invalid_artwork"})
         except (OSError, ValueError, RuntimeError, EOFError) as error:
@@ -103,7 +107,7 @@ class Bridge:
                 raise ValueError("无效的关键词或页码。")
             query = query.strip()
             kind = request.get("kind", "search" if query else "daily")
-            if kind not in ("daily", "weekly", "search", "author", "tag"):
+            if not isinstance(kind, str) or kind not in RANKING_MODES | {"search", "author", "tag"}:
                 raise ValueError("未知的 Pixiv 列表类型。")
             if kind == "author" and not re.fullmatch(_ID, query):
                 raise ValueError("无效的 Pixiv 作者 ID。")

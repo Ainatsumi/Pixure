@@ -127,8 +127,11 @@ class _GalleryHomeState extends State<GalleryHome> {
   late final _session =
       widget._sharedSession ??
       _GallerySession(widget.history ?? PixivHistory());
-  final _daily = _PixivFeed(PixivFeedKind.daily, 'Pixiv 日榜');
-  final _weekly = _PixivFeed(PixivFeedKind.weekly, 'Pixiv 周榜');
+  final _rankings = {
+    for (final kind in PixivFeedKind.values)
+      if (kind.rankingLabel case final label?)
+        kind: _PixivFeed(kind, 'Pixiv $label'),
+  };
   final _history = _PixivFeed(PixivFeedKind.history, '最近浏览');
   List<PixivVisit> _seenHistory = const [];
   late _PixivFeed _beforeHistory;
@@ -150,8 +153,9 @@ class _GalleryHomeState extends State<GalleryHome> {
   };
   final _personalVisibility = <PixivFeedKind, PixivVisibility>{};
   _BookmarkChange? _seenBookmarkChange;
-  late _PixivFeed _ranking = _daily;
-  late _PixivFeed _browseFeed = _daily;
+  late _PixivFeed _ranking = _rankings[PixivFeedKind.daily]!;
+  late _PixivFeed _browseFeed = _ranking;
+  var _observedLoginCheck = 0;
   late _PixivFeed _feed;
   _PixivFeed? _lastSearch;
   Object? _artworkLookup;
@@ -208,7 +212,7 @@ class _GalleryHomeState extends State<GalleryHome> {
     super.initState();
     final discovery = widget._discovery;
     _feed = discovery == null
-        ? _daily
+        ? _ranking
         : _PixivFeed(discovery.kind, discovery.title, query: discovery.query);
     _session.addListener(_sessionChanged);
     if (!_related) _syncHistory();
@@ -219,6 +223,14 @@ class _GalleryHomeState extends State<GalleryHome> {
   void _sessionChanged() {
     setState(() {
       if (!_related) _syncHistory();
+      if (_observedLoginCheck != _session.loginCheckId) {
+        _observedLoginCheck = _session.loginCheckId;
+        for (final feed in _rankings.values.where(
+          (feed) => feed.kind.isAgeRestricted,
+        )) {
+          _discardRestrictedRanking(feed);
+        }
+      }
       final change = _session.bookmarkChange;
       if (change == null || identical(change, _seenBookmarkChange)) return;
       _seenBookmarkChange = change;
@@ -250,6 +262,13 @@ class _GalleryHomeState extends State<GalleryHome> {
     });
   }
 
+  void _discardRestrictedRanking(_PixivFeed feed) {
+    feed.entries = [];
+    feed.selected = null;
+    feed.page = 0;
+    feed.more = false;
+  }
+
   void _syncHistory() {
     final visits = _session.history.entries;
     if (identical(visits, _seenHistory)) return;
@@ -270,8 +289,9 @@ class _GalleryHomeState extends State<GalleryHome> {
     }
     _search.dispose();
     _searchFocus.dispose();
-    _daily.scroll.dispose();
-    _weekly.scroll.dispose();
+    for (final feed in _rankings.values) {
+      feed.scroll.dispose();
+    }
     _history.scroll.dispose();
     _lastSearch?.scroll.dispose();
     for (final feed in _personalFeeds.values) {
@@ -365,7 +385,7 @@ class _GalleryHomeState extends State<GalleryHome> {
           ? await _loadPersonal(feed, page, rebuild, revision, loginCheck)
           : null;
       if (!mounted ||
-          (feed.kind.isPersonal &&
+          (feed.kind.needsAccount &&
               (loginCheck != _session.loginCheckId ||
                   revision != feed.bookmarkRevision))) {
         return;
@@ -374,7 +394,7 @@ class _GalleryHomeState extends State<GalleryHome> {
           ? await widget.source.works(feed.query, page, kind: feed.kind)
           : null;
       if (!mounted ||
-          (personal != null && loginCheck != _session.loginCheckId)) {
+          (feed.kind.needsAccount && loginCheck != _session.loginCheckId)) {
         return;
       }
       final actualPage = personal?.page ?? page;
@@ -393,31 +413,39 @@ class _GalleryHomeState extends State<GalleryHome> {
         feed.page = actualPage;
         feed.bookmarkOffsetsChanged = false;
       });
-      if (personal != null) {
+      if (personal != null || feed.kind.isAgeRestricted) {
         _session.update(() {
-          _session.personalOwner = personal.owner;
-          _session.personalVerified = true;
+          if (personal != null) {
+            _session.personalOwner = personal.owner;
+            _session.personalVerified = true;
+          }
           _session.loginRequired = false;
           _session.loginStatus = PixivLoginStatus.signedIn;
         });
       }
     } catch (error) {
       if (!mounted ||
-          (feed.kind.isPersonal &&
+          (feed.kind.needsAccount &&
               (loginCheck != _session.loginCheckId ||
                   revision != feed.bookmarkRevision))) {
         return;
       }
       if ((identical(feed, _feed) ||
-              identical(feed, _daily) ||
-              identical(feed, _weekly) ||
+              feed.kind.rankingLabel != null ||
               identical(feed, _lastSearch) ||
               feed.kind.isPersonal) &&
           error is PixivException &&
           error.requiresLogin) {
         _requireLogin();
       }
-      setState(() => feed.failure = (page: page, error: error));
+      setState(() {
+        if (feed.kind.isAgeRestricted &&
+            error is PixivException &&
+            error.rankingRestricted) {
+          _discardRestrictedRanking(feed);
+        }
+        feed.failure = (page: page, error: error);
+      });
     } finally {
       if (mounted) setState(() => feed.loading = false);
     }
@@ -483,6 +511,11 @@ class _GalleryHomeState extends State<GalleryHome> {
       if (!feed.kind.isPersonal && feed != _history) _browseFeed = feed;
       _artworkLookup = null;
     });
+    if (feed.kind.rankingLabel != null &&
+        feed.page == 0 &&
+        feed.failure == null) {
+      unawaited(_load(feed));
+    }
   }
 
   void _showHistory() {
@@ -559,11 +592,12 @@ class _GalleryHomeState extends State<GalleryHome> {
     final feed = _feed;
     if (await _openLogin() &&
         mounted &&
-        _isPersonal &&
+        !_isLocal &&
+        feed.kind.needsAccount &&
         identical(_feed, feed)) {
       await _load(
         feed,
-        page: feed.failure?.page ?? (feed.page == 0 ? 1 : feed.page),
+        page: feed.page == 0 ? 1 : feed.failure?.page ?? feed.page,
       );
     }
   }
@@ -571,7 +605,6 @@ class _GalleryHomeState extends State<GalleryHome> {
   void _showRanking(_PixivFeed feed) {
     _ranking = feed;
     _showFeed(feed);
-    if (feed.page == 0 && feed.failure == null) unawaited(_load(feed));
   }
 
   bool _needsLogin(Object error) =>
@@ -584,7 +617,10 @@ class _GalleryHomeState extends State<GalleryHome> {
     if (failure == null || feed.loading || _loggingIn) return;
     if (_needsLogin(failure.error) && !await _openLogin()) return;
     if (mounted && feed.failure == failure) {
-      await _load(feed, page: failure.page);
+      await _load(
+        feed,
+        page: feed.kind.isAgeRestricted && feed.page == 0 ? 1 : failure.page,
+      );
     }
   }
 
@@ -984,12 +1020,15 @@ class _GalleryHomeState extends State<GalleryHome> {
     final initialPage = _isHistory
         ? _session.history.lastPage(work.id) ?? 0
         : 0;
+    final trackHistory = !_feed.kind.isAgeRestricted;
     final route = MaterialPageRoute<void>(
       settings: RouteSettings(arguments: work),
       builder: (context) => ArtworkViewer(
         work: work,
         initialPage: initialPage,
-        onViewed: (work, page) => unawaited(_recordVisit(work, page)),
+        onViewed: trackHistory
+            ? (work, page) => unawaited(_recordVisit(work, page))
+            : null,
         loadPages: () async {
           if (work is PixivWork) {
             try {
@@ -1041,7 +1080,7 @@ class _GalleryHomeState extends State<GalleryHome> {
     unawaited(
       Navigator.of(context).push(route).whenComplete(() {
         if (identical(_viewerRoute, route)) _viewerRoute = null;
-        _resumePersonalAfterNavigation();
+        _resumeAccountFeedAfterNavigation();
       }),
     );
   }
@@ -1065,16 +1104,22 @@ class _GalleryHomeState extends State<GalleryHome> {
               ),
             ),
           )
-          .whenComplete(_resumePersonalAfterNavigation),
+          .whenComplete(_resumeAccountFeedAfterNavigation),
     );
   }
 
-  void _resumePersonalAfterNavigation() {
-    if (mounted &&
-        _isPersonal &&
-        (_feed.page == 0 || !_session.personalVerified) &&
-        _session.loginStatus == PixivLoginStatus.signedIn) {
+  void _resumeAccountFeedAfterNavigation() {
+    if (!mounted ||
+        _isLocal ||
+        _session.loginStatus != PixivLoginStatus.signedIn) {
+      return;
+    }
+    if (_isPersonal && (_feed.page == 0 || !_session.personalVerified)) {
       _showPersonal(_feed.kind, _feed.visibility);
+    } else if (_feed.kind.isAgeRestricted &&
+        _feed.page == 0 &&
+        _feed.failure == null) {
+      unawaited(_load(_feed));
     }
   }
 
@@ -1120,6 +1165,36 @@ class _GalleryHomeState extends State<GalleryHome> {
       ),
     );
   }
+
+  Widget _rankingMenu() => MenuAnchor(
+    style: const MenuStyle(
+      shape: WidgetStatePropertyAll(
+        RoundedRectangleBorder(
+          borderRadius: BorderRadius.all(Radius.circular(14)),
+        ),
+      ),
+    ),
+    menuChildren: [
+      for (final feed in _rankings.values) ...[
+        if (feed.kind == PixivFeedKind.dailyR18) const Divider(height: 1),
+        MenuItemButton(
+          onPressed: () => _showRanking(feed),
+          trailingIcon: identical(feed, _ranking)
+              ? const Icon(Icons.check_rounded, size: 18)
+              : null,
+          child: Text(feed.kind.rankingLabel!),
+        ),
+      ],
+    ],
+    builder: (context, controller, child) => OutlinedButton.icon(
+      onPressed: _loggingIn
+          ? null
+          : () => controller.isOpen ? controller.close() : controller.open(),
+      label: const Text('榜单'),
+      icon: const Icon(Icons.expand_more_rounded),
+      iconAlignment: IconAlignment.end,
+    ),
+  );
 
   Widget _personalNavigation() => SegmentedButton<PixivFeedKind>(
     key: const ValueKey('pixiv-personal-navigation'),
@@ -1407,46 +1482,19 @@ class _GalleryHomeState extends State<GalleryHome> {
                   onPressed: () => _showFeed(_browseFeed),
                   child: const Text('返回浏览'),
                 ),
-              ] else if (!_related) ...[
-                if (_feed == _ranking)
-                  SegmentedButton<PixivFeedKind>(
-                    segments: const [
-                      ButtonSegment(
-                        value: PixivFeedKind.daily,
-                        label: Text('日榜'),
-                      ),
-                      ButtonSegment(
-                        value: PixivFeedKind.weekly,
-                        label: Text('周榜'),
-                      ),
-                    ],
-                    showSelectedIcon: false,
-                    style: const ButtonStyle(
-                      visualDensity: VisualDensity.compact,
-                    ),
-                    selected: {_ranking.kind},
-                    onSelectionChanged: _loggingIn
-                        ? null
-                        : (value) => _showRanking(
-                            value.single == PixivFeedKind.weekly
-                                ? _weekly
-                                : _daily,
-                          ),
+              ] else if (_lastSearch case final search? when !_related)
+                TextButton(
+                  onPressed: () =>
+                      _showFeed(_feed == _ranking ? search : _ranking),
+                  child: Text(
+                    _feed == _ranking
+                        ? '返回搜索'
+                        : '返回${_ranking.kind.rankingLabel}',
                   ),
-                if (_lastSearch case final search?)
-                  TextButton(
-                    onPressed: () =>
-                        _showFeed(_feed == _ranking ? search : _ranking),
-                    child: Text(
-                      _feed == _ranking
-                          ? '返回搜索'
-                          : _ranking == _weekly
-                          ? '返回周榜'
-                          : '返回日榜',
-                    ),
-                  ),
-              ],
+                ),
               if (!_isLocal && !_related) ...[
+                const SizedBox(width: 8),
+                _rankingMenu(),
                 const SizedBox(width: 8),
                 _personalNavigation(),
               ],
@@ -1521,8 +1569,7 @@ class _GalleryHomeState extends State<GalleryHome> {
   Widget _galleryViews() {
     if (_related) return _galleryView(_feed);
     final feeds = [
-      _daily,
-      _weekly,
+      ..._rankings.values,
       ?_lastSearch,
       if (_openedHistory) _history,
       ..._personalFeeds.values,

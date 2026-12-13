@@ -1,7 +1,7 @@
 name: pixure
 description: Windows desktop gallery for browsing and downloading Pixiv works.
 publish_to: none
-version: 0.1.0-beta.5+6
+version: 0.1.0-beta.6+7
 
 environment:
   sdk: ^3.14.3

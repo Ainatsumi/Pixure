@@ -23,6 +23,15 @@ from .pixiv import (
     _settings_login_status, download_work, is_login_page, login_automatically, read_login_status,
 )
 
+_ILLUSTRATION_RANKS = {"daily", "weekly", "monthly", "rookie", "daily_r18", "weekly_r18"}
+_COMBINED_RANKS = {"original", "male", "female", "male_r18", "female_r18"}
+RANKING_MODES = _ILLUSTRATION_RANKS | _COMBINED_RANKS
+
+
+class PixivRankingRestricted(OSError):
+    def __init__(self):
+        super().__init__("当前 Pixiv 账号无法访问此 R-18 榜单。请在 Pixiv 网页查看账号的显示设置。")
+
 
 @dataclass
 class PixivItem(ImageItem):
@@ -119,7 +128,7 @@ class PixivGallery:
             yield browser
 
     @staticmethod
-    def _list_json(browser, path, *, bookmark_post=None, fresh=False):
+    def _list_json(browser, path, *, bookmark_post=None, fresh=False, restricted_ranking=False):
         result = browser.evaluate(
             """(async (path, post, fresh) => {
                     const options = {signal: AbortSignal.timeout(7000)};
@@ -162,6 +171,8 @@ class PixivGallery:
             raise OSError("Pixiv 请求过于频繁，请稍后重试。")
         if result.get("status") == 401 or is_login_page(result.get("redirect")):
             raise PixivLoginRequired()
+        if restricted_ranking and result.get("status") == 403:
+            raise PixivRankingRestricted()
         if result.get("missingToken"):
             raise OSError("无法获取 Pixiv 收藏凭据，请重试或使用 Edge 重新登录。")
         if result.get("status") or result.get("error") or result.get("redirect"):
@@ -172,7 +183,9 @@ class PixivGallery:
 
     def works(self, query: str, page: int, kind: str | None = None):
         kind = kind or ("search" if query else "daily")
-        with self._list_tab() as browser:
+        restricted = kind in RANKING_MODES and kind.endswith("_r18")
+        landing = "/bookmark.php" if restricted else "/ranking.php?mode=daily&content=illust"
+        with self._list_tab(landing) as browser:
             if kind == "author":
                 rows, more = self._author_works(browser, query, page)
             elif kind in {"search", "tag"}:
@@ -186,9 +199,17 @@ class PixivGallery:
                 rows = search.get("data", [])
                 more = len(rows) >= 60 and int(search.get("total") or page * 60 + 1) > page * 60
             else:
-                path = f"/ranking.php?mode={kind}&content=illust&p={page}&format=json"
-                result = self._list_json(browser, path)
-                rows = result.get("contents", [])
+                if kind not in RANKING_MODES:
+                    raise ValueError("未知的 Pixiv 榜单类型。")
+                if restricted:
+                    self._own_user(browser)
+                content = "all" if kind in _COMBINED_RANKS else "illust"
+                params = urlencode({"mode": kind, "content": content, "p": page, "format": "json"})
+                result = self._list_json(browser, f"/ranking.php?{params}",
+                                         fresh=restricted, restricted_ranking=restricted)
+                rows = result.get("contents")
+                if result.get("mode") != kind or not isinstance(rows, list):
+                    raise OSError("Pixiv 返回的榜单与所选类型不符，请重试。")
                 more = bool(result.get("next"))
         return self._list_items(rows), more
 

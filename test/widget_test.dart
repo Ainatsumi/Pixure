@@ -29,6 +29,7 @@ class _FixtureSource implements PixivSource, LocalLibrary {
   final requests = <(String, int)>[];
   final feedRequests = <(PixivFeedKind, String, int)>[];
   PixivBatch Function(String query, int page)? feedResponse;
+  PixivBatch Function(PixivFeedKind kind, int page)? rankingResponse;
   final personalRequests = <(PixivFeedKind, PixivVisibility, int, String?)>[];
   PixivPersonalBatch Function(PixivFeedKind, PixivVisibility, int, String?)?
   personalResponse;
@@ -92,6 +93,9 @@ class _FixtureSource implements PixivSource, LocalLibrary {
   }) async {
     requests.add((query, page));
     feedRequests.add((kind, query, page));
+    if (kind.rankingLabel != null && rankingResponse != null) {
+      return rankingResponse!(kind, page);
+    }
     return feedResponse?.call(query, page) ?? (works: [work], more: page == 1);
   }
 
@@ -178,7 +182,80 @@ class _FixtureSource implements PixivSource, LocalLibrary {
   }
 }
 
+Future<void> _chooseRanking(WidgetTester tester, String label) async {
+  await tester.tap(find.text('榜单').hitTestable());
+  await tester.pumpAndSettle();
+  await tester.tap(find.text(label).hitTestable());
+  await tester.pumpAndSettle();
+}
+
 void main() {
+  testWidgets(
+    'Ranking picker keeps categories and retries the selected R-18 feed',
+    (tester) async {
+      tester.view.physicalSize = const Size(1240, 750);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final source = _FixtureSource();
+      source.rankingResponse = (kind, page) {
+        if (kind.isAgeRestricted &&
+            source.loginState != PixivLoginStatus.signedIn) {
+          throw const PixivException('Pixiv 要求登录。', code: 'login_required');
+        }
+        if (kind == PixivFeedKind.maleR18) {
+          throw const PixivException(
+            '当前账号无法访问此榜单。',
+            code: 'ranking_restricted',
+          );
+        }
+        return (works: [work], more: false);
+      };
+      await tester.pumpWidget(
+        PixureApp(
+          source: source,
+          localLibrary: source,
+          layouts: GalleryLayouts(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await _chooseRanking(tester, '男性向');
+      await _chooseRanking(tester, '女性向');
+      await _chooseRanking(tester, '男性向');
+      expect(find.text('Pixiv 男性向'), findsOneWidget);
+      expect(source.feedRequests.map((request) => request.$1), [
+        PixivFeedKind.daily,
+        PixivFeedKind.male,
+        PixivFeedKind.female,
+      ]);
+
+      await _chooseRanking(tester, 'R-18 日榜');
+      expect(find.text('重新登录'), findsOneWidget);
+      await tester.tap(find.text('重新登录').hitTestable());
+      await tester.pumpAndSettle();
+      expect(find.text('Pixiv R-18 日榜'), findsOneWidget);
+      expect(source.feedRequests, hasLength(4));
+      source.nextLoginState = PixivLoginStatus.signedIn;
+      await tester.tap(find.text('重新登录').hitTestable());
+      await tester.pumpAndSettle();
+      expect(find.text('Pixiv R-18 日榜'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('work-hit-12345')).hitTestable(),
+        findsOneWidget,
+      );
+      expect(source.feedRequests.skip(3).map((request) => request.$1), [
+        PixivFeedKind.dailyR18,
+        PixivFeedKind.dailyR18,
+      ]);
+
+      await _chooseRanking(tester, 'R-18 男性向');
+      expect(find.text('当前账号无法访问此榜单。'), findsOneWidget);
+      expect(find.text('重新登录'), findsNothing);
+      expect(source.loginAttempts, 2);
+    },
+  );
+
   testWidgets('History reopens the last page in the shared gallery', (
     tester,
   ) async {
@@ -893,17 +970,14 @@ void main() {
 
       await goTo(500);
       final dailyOffset = position().pixels;
-      await tester.tap(find.text('周榜'));
-      await tester.pumpAndSettle();
+      await _chooseRanking(tester, '周榜');
       expect(find.text('Pixiv 周榜'), findsOneWidget);
       expect(position().pixels, 0);
       await goTo(950);
       final weeklyOffset = position().pixels;
-      await tester.tap(find.text('日榜'));
-      await tester.pumpAndSettle();
+      await _chooseRanking(tester, '日榜');
       expect(position().pixels, closeTo(dailyOffset, 1));
-      await tester.tap(find.text('周榜'));
-      await tester.pumpAndSettle();
+      await _chooseRanking(tester, '周榜');
       expect(position().pixels, closeTo(weeklyOffset, 1));
       expect(source.feedRequests, [
         (PixivFeedKind.daily, '', 1),
@@ -1004,8 +1078,7 @@ void main() {
       expect(find.text('2 / 3'), findsOneWidget);
       await tester.tap(find.byTooltip('返回图库'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('周榜'));
-      await tester.pumpAndSettle();
+      await _chooseRanking(tester, '周榜');
       expect(source.feedRequests.last, (PixivFeedKind.weekly, '', 1));
       expect(find.textContaining('正在下载'), findsOneWidget);
 
