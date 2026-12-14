@@ -47,15 +47,69 @@ class PythonPixiv implements PixivSource, LocalLibrary {
   Future<PixivLoginStatus> login() async =>
       PixivLoginStatus.fromWire(await _request('login', timeout: null));
 
+  ArtistProfile _profile(Json data) => (
+    artist: PixivArtist.fromJson(data),
+    bio: data['bio'] as String,
+    owner: data['owner'] as String?,
+    followed: data['followed'] as bool,
+  );
+
+  @override
+  Future<ArtistProfile> profile(String author) async => _profile(
+    await _request('profile', arguments: {'author': author}) as Json,
+  );
+
+  @override
+  Future<ArtistProfile> setFollow(
+    ArtistProfile profile,
+    PixivVisibility? visibility,
+  ) async => _profile(
+    await _request(
+      'setFollow',
+      arguments: {
+        'author': profile.artist.id,
+        'owner': profile.owner,
+        'visibility': visibility?.name,
+      },
+    ) as Json,
+  );
+
+  @override
+  Future<SimilarBatch> similar(String work, List<String>? remaining) async {
+    final result = await _request(
+      'similar',
+      arguments: {'work': work, 'remaining': remaining},
+    ) as Json;
+    return (
+      works: (result['items'] as List)
+          .cast<Json>()
+          .map(PixivWork.fromJson)
+          .toList(),
+      remaining: (result['remaining'] as List).cast<String>(),
+    );
+  }
+
   @override
   Future<PixivBatch> works(
     String query,
     int page, {
     required PixivFeedKind kind,
+    PixivSearchFilters filters = defaultPixivSearchFilters,
   }) async {
     final result = await _request(
       'works',
-      arguments: {'query': query, 'page': page, 'kind': kind.wireName},
+      arguments: {
+        'query': query,
+        'page': page,
+        'kind': kind.wireName,
+        if (kind == PixivFeedKind.search)
+          'filters': {
+            'type': filters.type.name,
+            'exactTag': filters.exactTag,
+            'start': filters.start?.toIso8601String().split('T').first,
+            'end': filters.end?.toIso8601String().split('T').first,
+          },
+      },
     ) as Json;
     return (
       works: (result['items'] as List)
@@ -93,9 +147,9 @@ class PythonPixiv implements PixivSource, LocalLibrary {
     return (
       owner: result['owner'] as String,
       page: result['page'] as int,
-      entries: kind == PixivFeedKind.bookmarks
-          ? items.map(PixivWork.fromJson).toList()
-          : items.map(PixivArtist.fromJson).toList(),
+      entries: kind == PixivFeedKind.following
+          ? items.map(PixivArtist.fromJson).toList()
+          : items.map(PixivWork.fromJson).toList(),
       more: result['more'] as bool,
     );
   }

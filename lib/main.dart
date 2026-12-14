@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'src/gallery.dart';
+import 'src/download_queue.dart';
 import 'src/gallery_layouts.dart';
 import 'src/local_library.dart';
 import 'src/pixiv_history.dart';
@@ -17,6 +18,7 @@ Future<void> main() async {
       localLibrary: bridge,
       layouts: layouts,
       history: history,
+      downloads: await DownloadQueue.load(bridge),
     ),
   );
 }
@@ -27,6 +29,7 @@ class PixureApp extends StatelessWidget {
     required this.localLibrary,
     required this.layouts,
     this.history,
+    this.downloads,
     super.key,
   });
 
@@ -34,20 +37,29 @@ class PixureApp extends StatelessWidget {
   final LocalLibrary localLibrary;
   final GalleryLayouts layouts;
   final PixivHistory? history;
+  final DownloadQueue? downloads;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) =>
+      ListenableBuilder(listenable: layouts, builder: (context, _) => _app());
+
+  Widget _app() {
+    final accent = const [
+      Color(0xffc5a3ff),
+      Color(0xffffa4bd),
+      Color(0xff83dcdf),
+    ][layouts.accent];
     final palette =
         ColorScheme.fromSeed(
           brightness: Brightness.dark,
-          seedColor: const Color(0xffab8df6),
-          surface: const Color(0xff131118),
+          seedColor: accent,
+          surface: const Color(0xff100f19),
         ).copyWith(
-          primary: const Color(0xffceb9ff),
+          primary: accent,
           onPrimary: const Color(0xff24143b),
-          surfaceContainer: const Color(0xff1d1926),
-          surfaceContainerHigh: const Color(0xff262132),
-          outlineVariant: const Color(0xff3c314e),
+          surfaceContainer: const Color(0xff191824),
+          surfaceContainerHigh: const Color(0xff211f30),
+          outlineVariant: const Color(0xff312e42),
         );
     final theme = ThemeData(
       colorScheme: palette,
@@ -59,7 +71,7 @@ class PixureApp extends StatelessWidget {
         fillColor: palette.surfaceContainerHigh,
         isDense: true,
         border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(14),
+          borderRadius: BorderRadius.circular(24),
           borderSide: BorderSide.none,
         ),
       ),
@@ -73,6 +85,7 @@ class PixureApp extends StatelessWidget {
         localLibrary: localLibrary,
         layouts: layouts,
         history: history,
+        downloads: downloads,
       ),
     );
   }

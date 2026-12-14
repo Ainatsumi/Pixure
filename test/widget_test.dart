@@ -3,11 +3,12 @@ import 'dart:io';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart'
-    show MethodCall, MethodChannel, SystemChannels;
+    show LogicalKeyboardKey, MethodCall, MethodChannel, SystemChannels;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pixure/main.dart';
+import 'package:pixure/src/download_queue.dart';
 import 'package:pixure/src/gallery_layouts.dart';
 import 'package:pixure/src/local_library.dart';
 import 'package:pixure/src/pixiv_history.dart';
@@ -28,6 +29,7 @@ const work = PixivWork(
 class _FixtureSource implements PixivSource, LocalLibrary {
   final requests = <(String, int)>[];
   final feedRequests = <(PixivFeedKind, String, int)>[];
+  final searchRequests = <(String, int, PixivSearchFilters)>[];
   PixivBatch Function(String query, int page)? feedResponse;
   PixivBatch Function(PixivFeedKind kind, int page)? rankingResponse;
   final personalRequests = <(PixivFeedKind, PixivVisibility, int, String?)>[];
@@ -85,14 +87,56 @@ class _FixtureSource implements PixivSource, LocalLibrary {
     return loginState = nextLoginState;
   }
 
+  final followWrites = <PixivVisibility?>[];
+  bool followed = false;
+  bool failFollow = false;
+
+  @override
+  Future<ArtistProfile> profile(String author) async => (
+    artist: PixivArtist(id: author, title: '作者资料', avatar: ''),
+    bio: '作者简介',
+    owner: loginState == PixivLoginStatus.signedIn ? '302' : null,
+    followed: followed,
+  );
+
+  @override
+  Future<ArtistProfile> setFollow(
+    ArtistProfile current,
+    PixivVisibility? visibility,
+  ) async {
+    followWrites.add(visibility);
+    if (failFollow) throw const PixivException('模拟关注失败');
+    followed = visibility != null;
+    return profile(current.artist.id);
+  }
+
+  bool failSimilarPage = false;
+  @override
+  Future<SimilarBatch> similar(String id, List<String>? remaining) async {
+    final page = remaining == null ? 1 : 2;
+    feedRequests.add((PixivFeedKind.similar, id, page));
+    if (remaining != null) {
+      expect(remaining, ['42']);
+      if (failSimilarPage) throw const PixivException('续页中断');
+    }
+    return (
+      works: feedResponse!(id, page).works,
+      remaining: page == 1 ? ['42'] : <String>[],
+    );
+  }
+
   @override
   Future<PixivBatch> works(
     String query,
     int page, {
     required PixivFeedKind kind,
+    PixivSearchFilters filters = defaultPixivSearchFilters,
   }) async {
     requests.add((query, page));
     feedRequests.add((kind, query, page));
+    if (kind == PixivFeedKind.search) {
+      searchRequests.add((query, page, filters));
+    }
     if (kind.rankingLabel != null && rankingResponse != null) {
       return rankingResponse!(kind, page);
     }
@@ -190,6 +234,471 @@ Future<void> _chooseRanking(WidgetTester tester, String label) async {
 }
 
 void main() {
+  testWidgets('Star gallery sidebar, artwork actions and recommendations', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1240, 750);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final layouts = GalleryLayouts();
+    final source = _FixtureSource()..loginState = PixivLoginStatus.signedIn;
+    source.personalResponse = (kind, visibility, page, owner) => (
+      owner: '302',
+      page: 1,
+      more: false,
+      entries: [
+        for (final i in [1, 2, 3])
+          PixivWork(
+            id: '$i',
+            title: '横幅$i',
+            author: '作者',
+            width: 900,
+            height: 500,
+            pageCount: 1,
+            cover: work.cover,
+          ),
+      ],
+    );
+    await tester.pumpWidget(
+      PixureApp(source: source, localLibrary: source, layouts: layouts),
+    );
+    await tester.pumpAndSettle();
+    Future<void> click(Finder f) async {
+      await tester.tap(f.hitTestable().first);
+      await tester.pumpAndSettle();
+    }
+
+    await click(find.byTooltip('收起侧栏'));
+    expect(find.text('本地图库'), findsNothing);
+    await click(find.byTooltip('展开侧栏'));
+    await click(find.byTooltip('管理收藏'));
+    await click(find.text('收藏'));
+    await click(find.text('私密收藏'));
+    expect(source.bookmarkWrites, [PixivVisibility.private]);
+    await click(find.byTooltip('设置'));
+    await click(find.text('紧凑排列'));
+    expect(layouts.enabled(GalleryOption.compact), isTrue);
+    await click(find.text('完成'));
+    await click(find.byTooltip('为你推荐'));
+    await click(find.byTooltip('下一幅精选'));
+    await click(find.text('查看作品'));
+    expect(source.pageRequests, ['2']);
+    await click(find.byTooltip('收起作品信息'));
+    expect(find.text('相似作品'), findsNothing);
+    await click(find.byTooltip('返回图库'));
+    await click(find.byTooltip('固定预览栏'));
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('关闭预览'), findsNothing);
+    await tester.enterText(find.byType(TextField), '初音');
+    await tester.pumpAndSettle();
+    await click(find.text('初音ミク'));
+    expect(source.searchRequests.single.$1, '初音ミク');
+    tester.view.physicalSize = const Size(820, 650);
+    await tester.pumpAndSettle();
+    await click(find.byTooltip('发现'));
+    await click(find.text('星空'));
+    expect(source.searchRequests.last.$1, '星空');
+  });
+
+  test(
+    'Queue serializes downloads, persists pending scopes and isolates failures',
+    () async {
+      final dir = await Directory.systemTemp.createTemp('pixure-queue-');
+      addTearDown(() => dir.delete(recursive: true));
+      final file = File('${dir.path}/tasks.json');
+      final source = _FixtureSource();
+      final first = Completer<String>();
+      source.downloadAttempt = first;
+      final queue = DownloadQueue(source, file: file);
+      addTearDown(queue.dispose);
+      expect(queue.add(work, dir.path, null), isTrue);
+      expect(queue.add(work, dir.path, null), isFalse);
+      queue.add(work, dir.path, 1);
+      queue.add(work, dir.path, 2);
+      await queue.flushed;
+      expect(source.downloadPages, [null]);
+      final restored = await DownloadQueue.load(source, storage: file);
+      expect(restored.tasks.map((t) => t.pageIndex), [null, 1, 2]);
+      expect(
+        restored.tasks.every(
+          (t) => t.state == DownloadState.paused && t.directory == dir.path,
+        ),
+        isTrue,
+      );
+      restored.dispose();
+      final done = Completer<void>();
+      queue.addListener(() {
+        if (queue.current == null && !done.isCompleted) done.complete();
+      });
+      source.downloadAttempt = null;
+      first.completeError(const PixivException('模拟断线'));
+      await done.future.timeout(const Duration(seconds: 5));
+      await queue.flushed;
+      expect(source.downloadPages, [null, 1, 2]);
+      final pending = await DownloadQueue.load(source, storage: file);
+      addTearDown(pending.dispose);
+      expect(pending.tasks.single.pageIndex, isNull);
+      pending.retry(pending.tasks.single);
+      await pending.flushed;
+      await Future<void>.delayed(Duration.zero);
+      await pending.flushed;
+      expect(source.downloadPages, [null, 1, 2, null]);
+      expect(await file.readAsString(), '[]');
+    },
+  );
+
+  testWidgets(
+    'Search restores filters, loaded pages and position after viewing',
+    (tester) async {
+      tester.view.physicalSize = const Size(1240, 750);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final source = _FixtureSource()
+        ..feedResponse = (query, page) => (
+          works: [
+            for (var index = 0; index < 28; index++)
+              PixivWork(
+                id: '${page * 1000 + index}',
+                title: '第 $page 页作品 $index',
+                author: work.author,
+                width: 500,
+                height: 600,
+                pageCount: 3,
+                cover: work.cover,
+              ),
+          ],
+          more: page == 1,
+        );
+      await tester.pumpWidget(
+        PixureApp(
+          source: source,
+          localLibrary: source,
+          layouts: GalleryLayouts(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      Future<void> click(Finder finder) async {
+        await tester.tap(finder.hitTestable());
+        await tester.pumpAndSettle();
+      }
+
+      await click(find.byTooltip('搜索筛选'));
+      await click(find.text('漫画'));
+      await click(find.text('近 30 天'));
+      await click(find.text('精确标签'));
+      await click(find.text('应用筛选'));
+      expect(source.searchRequests, isEmpty);
+
+      await tester.enterText(find.byType(TextField), '初音ミク');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      final first = source.searchRequests.single;
+      final today = DateUtils.dateOnly(DateTime.now());
+      expect(first, (
+        '初音ミク',
+        1,
+        (
+          type: PixivSearchType.manga,
+          start: DateTime(today.year, today.month, today.day - 29),
+          end: today,
+          exactTag: true,
+        ),
+      ));
+
+      final scrollable = find.descendant(
+        of: find.byType(CustomScrollView),
+        matching: find.byType(Scrollable),
+      );
+      ScrollPosition position() =>
+          tester.state<ScrollableState>(scrollable).position;
+      for (var index = 0; index < 2; index++) {
+        position().jumpTo(position().maxScrollExtent);
+        await tester.pumpAndSettle();
+      }
+      await click(find.text('加载更多'));
+      expect(source.searchRequests.last, ('初音ミク', 2, first.$3));
+      final workCard = find.byKey(const ValueKey('work-hit-2000'));
+      await tester.scrollUntilVisible(workCard, 160, scrollable: scrollable);
+      await tester.pumpAndSettle();
+      final offset = position().pixels;
+      await tester.tap(workCard.hitTestable());
+      await tester.pump(kDoubleTapTimeout);
+      await tester.pumpAndSettle();
+      await click(find.text('打开大图'));
+      expect(source.pageRequests, ['2000']);
+      await click(find.byTooltip('返回图库'));
+      expect(workCard.hitTestable(), findsOneWidget);
+      expect(position().pixels, closeTo(offset, 1));
+      expect(source.searchRequests, hasLength(2));
+
+      await click(find.byTooltip('搜索筛选'));
+      expect(
+        tester.widget<SwitchListTile>(find.byType(SwitchListTile)).value,
+        isTrue,
+      );
+      expect(
+        tester
+            .widget<SegmentedButton<PixivSearchType>>(
+              find.byType(SegmentedButton<PixivSearchType>),
+            )
+            .selected,
+        {PixivSearchType.manga},
+      );
+      final recent = find.ancestor(
+        of: find.text('近 30 天'),
+        matching: find.byType(ChoiceChip),
+      );
+      expect(tester.widget<ChoiceChip>(recent).selected, isTrue);
+      await click(find.text('取消'));
+      expect(position().pixels, closeTo(offset, 1));
+      await click(find.text('返回日榜'));
+      await click(find.text('返回搜索'));
+      expect(position().pixels, closeTo(offset, 1));
+      expect(source.searchRequests, hasLength(2));
+
+      await click(find.byTooltip('搜索筛选'));
+      await click(find.text('恢复默认'));
+      expect(source.searchRequests.last, (
+        '初音ミク',
+        1,
+        defaultPixivSearchFilters,
+      ));
+    },
+  );
+
+  testWidgets(
+    'Author profile follows privately, confirms removal and recovers from failure',
+    (tester) async {
+      tester.view.physicalSize = const Size(1240, 750);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final source = _FixtureSource()..loginState = PixivLoginStatus.signedIn;
+      source.personalResponse = (kind, visibility, page, owner) => (
+        owner: '302',
+        page: 1,
+        more: false,
+        entries: [
+          if (source.followed && visibility == PixivVisibility.private)
+            const PixivArtist(id: '54321', title: '作者资料', avatar: ''),
+        ],
+      );
+      await tester.pumpWidget(
+        PixureApp(
+          source: source,
+          localLibrary: source,
+          layouts: GalleryLayouts(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      Future<void> tap(String label) async {
+        await tester.tap(find.text(label).hitTestable().first);
+        await tester.pumpAndSettle();
+      }
+
+      await tester.tap(find.byKey(const ValueKey('work-hit-12345')));
+      await tester.pump(kDoubleTapTimeout);
+      await tester.pumpAndSettle();
+      await tap('打开大图');
+      await tap(work.author);
+      await tap('简介');
+      await tap('关闭');
+      source.failFollow = true;
+      await tap('关注');
+      await tap('公开关注');
+      expect(find.text('模拟关注失败'), findsOneWidget);
+      source.failFollow = false;
+      await tap('重读关注状态');
+      await tap('关注');
+      await tap('私密关注');
+      expect(find.text('已关注'), findsOneWidget);
+      for (final label in ['返回作品', '返回图库']) {
+        await tester.tap(find.byTooltip(label));
+        await tester.pumpAndSettle();
+      }
+      await tap('我的关注');
+      await tap('私密');
+      await tester.tap(find.byKey(const ValueKey('artist-54321')));
+      await tester.pumpAndSettle();
+      await tap('已关注');
+      await tap('保留关注');
+      expect(source.followWrites, [
+        PixivVisibility.public,
+        PixivVisibility.private,
+      ]);
+      await tap('已关注');
+      await tap('确认取消关注');
+      expect(source.followWrites.last, isNull);
+      expect(find.text('关注'), findsOneWidget);
+      await tester.tap(find.byTooltip('返回关注'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('artist-54321')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Recommendations retain results on failed refresh and reset on account switch',
+    (tester) async {
+      tester.view.physicalSize = const Size(1240, 750);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final source = _FixtureSource()..loginState = PixivLoginStatus.signedIn;
+      var fail = false;
+      var owner = '302';
+      source.personalResponse = (kind, visibility, page, previous) {
+        if (fail) throw const PixivException('刷新中断');
+        return (
+          owner: owner,
+          page: 1,
+          more: true,
+          entries: [
+            for (var i = 0; i < 25; i++)
+              PixivWork(
+                id: '$owner-$i',
+                title: '推荐 $i',
+                author: '作者',
+                width: 480,
+                height: 580,
+                pageCount: 1,
+                cover: work.cover,
+              ),
+          ],
+        );
+      };
+      await tester.pumpWidget(
+        PixureApp(
+          source: source,
+          localLibrary: source,
+          layouts: GalleryLayouts(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final entrance = find.descendant(
+        of: find.byKey(const ValueKey('pixiv-personal-navigation')),
+        matching: find.text('为你推荐'),
+      );
+      await tester.tap(entrance);
+      await tester.pumpAndSettle();
+      expect(source.personalRequests.single.$1, PixivFeedKind.recommendations);
+      expect(find.byKey(const ValueKey('work-hit-302-0')), findsOneWidget);
+      fail = true;
+      await tester.tap(find.byTooltip('刷新'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('work-hit-302-0')), findsOneWidget);
+      fail = false;
+      owner = '456';
+      await tester.tap(find.text('重试刷新'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('work-hit-456-0')), findsOneWidget);
+      expect(find.byKey(const ValueKey('work-hit-302-0')), findsNothing);
+      source.loginState = PixivLoginStatus.signedOut;
+      await tester.tap(find.byTooltip('刷新'));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('work-hit-456-0')).hitTestable(),
+        findsNothing,
+      );
+      source.nextLoginState = PixivLoginStatus.signedIn;
+      owner = '789';
+      await tester.tap(find.text('重新登录').hitTestable().first);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('work-hit-789-0')), findsOneWidget);
+      expect(find.byKey(const ValueKey('work-hit-456-0')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Following updates page in the gallery and preserve scroll after viewing',
+    (tester) async {
+      tester.view.physicalSize = const Size(1240, 750);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final source = _FixtureSource()..loginState = PixivLoginStatus.signedIn;
+      source.personalResponse = (kind, visibility, page, owner) => (
+        owner: '302',
+        page: page,
+        more: page == 1,
+        entries: [
+          for (var index = 0; index < 28; index++)
+            PixivWork(
+              id: '${page * 1000 + index}',
+              title: '第 $page 页作品 $index',
+              author: work.author,
+              width: 500,
+              height: 600,
+              pageCount: 3,
+              cover: work.cover,
+            ),
+        ],
+      );
+      await tester.pumpWidget(
+        PixureApp(
+          source: source,
+          localLibrary: source,
+          layouts: GalleryLayouts(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final entrance = find.descendant(
+        of: find.byKey(const ValueKey('pixiv-personal-navigation')),
+        matching: find.text('关注动态'),
+      );
+      await tester.tap(entrance);
+      await tester.pumpAndSettle();
+      expect(find.text('公开').hitTestable(), findsNothing);
+      expect(find.text('私密').hitTestable(), findsNothing);
+      ScrollPosition position() => tester
+          .state<ScrollableState>(
+            find.descendant(
+              of: find.byType(CustomScrollView),
+              matching: find.byType(Scrollable),
+            ),
+          )
+          .position;
+
+      for (var index = 0; index < 2; index++) {
+        position().jumpTo(position().maxScrollExtent);
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(find.text('加载更多').hitTestable());
+      await tester.pumpAndSettle();
+      expect(source.personalRequests, [
+        (PixivFeedKind.followUpdates, PixivVisibility.public, 1, null),
+        (PixivFeedKind.followUpdates, PixivVisibility.public, 2, '302'),
+      ]);
+      final card = find.byKey(const ValueKey('work-hit-2000'));
+      await tester.scrollUntilVisible(
+        card,
+        160,
+        scrollable: find.descendant(
+          of: find.byType(CustomScrollView),
+          matching: find.byType(Scrollable),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final offset = position().pixels;
+      expect(offset, greaterThan(0));
+      await tester.tap(card.hitTestable());
+      await tester.pump(kDoubleTapTimeout);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('打开大图').hitTestable());
+      await tester.pumpAndSettle();
+      expect(source.pageRequests, ['2000']);
+      await tester.tap(find.byTooltip('返回图库'));
+      await tester.pumpAndSettle();
+      expect(position().pixels, closeTo(offset, 1));
+      expect(card.hitTestable(), findsOneWidget);
+      expect(source.personalRequests, hasLength(2));
+    },
+  );
+
   testWidgets(
     'Ranking picker keeps categories and retries the selected R-18 feed',
     (tester) async {
@@ -835,6 +1344,17 @@ void main() {
       await tester.tap(find.text('加载更多'));
       await tester.pumpAndSettle();
       expect(find.text('连接中断'), findsOneWidget);
+      await tester.tap(find.byTooltip('下载队列'));
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text('下载队列'),
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('关闭'));
+      await tester.pumpAndSettle();
       expect(position().pixels, closeTo(beforeAppend, 1));
       expect(find.byKey(const ValueKey('work-hit--23')), findsOneWidget);
 
@@ -843,7 +1363,15 @@ void main() {
       await tester.pumpAndSettle();
       expect(source.requests, [('', 1), ('', 2), ('', 2)]);
       expect(find.byKey(const ValueKey('work-hit--23')), findsOneWidget);
-      position().jumpTo(1900);
+      // Locate the same page-two work independently of column count and tile density.
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('work-hit--32')),
+        180,
+        scrollable: find.descendant(
+          of: find.byType(CustomScrollView),
+          matching: find.byType(Scrollable),
+        ),
+      );
       await tester.pumpAndSettle();
       final dailyOffset = position().pixels;
       expect(dailyOffset, greaterThan(beforeAppend));
@@ -921,7 +1449,7 @@ void main() {
   );
 
   testWidgets(
-    'Author and tag paging return to the same artwork and rank position',
+    'Author, tag and similar work paging return to the same artwork and rank position',
     (tester) async {
       tester.view.physicalSize = const Size(1240, 750);
       tester.view.devicePixelRatio = 1;
@@ -1030,12 +1558,42 @@ void main() {
         expect(find.text('2 / 3'), findsOneWidget);
         expect(source.pageRequests, [originalId]);
       }
+      await tester.tap(find.text('相似作品'));
+      await tester.pumpAndSettle();
+      expect(source.feedRequests.last, (PixivFeedKind.similar, originalId, 1));
+      await goTo(position().maxScrollExtent);
+      await goTo(position().maxScrollExtent);
+      source.failSimilarPage = true;
+      await tester.tap(find.text('加载更多'));
+      await tester.pumpAndSettle();
+      expect(find.text('重试加载更多'), findsOneWidget);
+      expect(card, findsOneWidget);
+      source.failSimilarPage = false;
+      await tester.tap(find.text('重试加载更多'));
+      await tester.pumpAndSettle();
+      expect(source.feedRequests.last, (PixivFeedKind.similar, originalId, 2));
+      await goTo(position().maxScrollExtent);
+      await goTo(position().maxScrollExtent);
+      expect(find.text('已看完相似作品'), findsOneWidget);
+      final relatedOffset = position().pixels;
+      await tester.tap(card);
+      await tester.pump(kDoubleTapTimeout);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('打开大图'));
+      await tester.pumpAndSettle();
+      expect(source.pageRequests, hasLength(2));
+      await tester.tap(find.byTooltip('返回图库'));
+      await tester.pumpAndSettle();
+      expect(position().pixels, closeTo(relatedOffset, 1));
+      await tester.tap(find.byTooltip('返回作品'));
+      await tester.pumpAndSettle();
+      expect(find.text('2 / 3'), findsOneWidget);
       await tester.tap(find.byTooltip('返回图库'));
       await tester.pumpAndSettle();
       expect(find.text('Pixiv 周榜'), findsOneWidget);
       expect(position().pixels, closeTo(weeklyOffset, 1));
       expect(source.loginChecks, 1);
-      expect(source.feedRequests, hasLength(6));
+      expect(source.feedRequests, hasLength(9));
     },
   );
 
@@ -1085,6 +1643,17 @@ void main() {
       source.downloadAttempt!.completeError(const PixivException('连接中断'));
       await tester.pumpAndSettle();
       expect(find.text('连接中断'), findsOneWidget);
+      await tester.tap(find.byTooltip('下载队列'));
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text('下载队列'),
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('关闭'));
+      await tester.pumpAndSettle();
       source.downloadAttempt = null;
       await tester.tap(find.text('重试下载'));
       await tester.pumpAndSettle();

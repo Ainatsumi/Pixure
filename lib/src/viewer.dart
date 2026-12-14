@@ -19,6 +19,7 @@ class ArtworkViewer extends StatefulWidget {
     required this.buildAction,
     required this.status,
     this.initialPage = 0,
+    this.showInfo = true,
     this.onViewed,
     this.bookmarkAction,
     this.onReauthenticate,
@@ -31,6 +32,7 @@ class ArtworkViewer extends StatefulWidget {
   final Widget Function(int page, int count) buildAction;
   final Widget status;
   final int initialPage;
+  final bool showInfo;
   final void Function(PixivWork, int)? onViewed;
   final Widget Function(PixivWork work)? bookmarkAction;
   final Future<bool> Function()? onReauthenticate;
@@ -46,6 +48,7 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
   late final ScrollController _thumbnails;
   late Future<ArtworkViewContent> _pages;
   var _page = 0;
+  late bool _info = widget.showInfo;
   var _reauthenticating = false;
 
   @override
@@ -241,6 +244,7 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
             final pages = snapshot.data?.pictures ?? const <GalleryPicture>[];
             final details = snapshot.data?.details;
             final discover = widget.onDiscover;
+            final wide = MediaQuery.sizeOf(context).width >= 960;
             final author = details?.author.isNotEmpty == true
                 ? details!.author
                 : widget.work.subtitle;
@@ -288,58 +292,112 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
                               ],
                             ),
                           ),
-                          const SizedBox(width: 16),
-                          if (details != null && widget.bookmarkAction != null)
-                            widget.bookmarkAction!(details),
-                          widget.buildAction(_page, pages.length),
+                          if (details != null && discover != null)
+                            IconButton(
+                              tooltip: _info ? '收起作品信息' : '展开作品信息',
+                              onPressed: () => setState(() => _info = !_info),
+                              isSelected: _info,
+                              icon: const Icon(Icons.info_outline_rounded),
+                            ),
+                          const SizedBox(width: 10),
+                          if (widget.work is! PixivWork)
+                            widget.buildAction(_page, pages.length),
                         ],
                       ),
                     ),
-                    if (details != null &&
-                        discover != null &&
-                        (details.authorId.isNotEmpty ||
-                            details.tags.isNotEmpty))
+                    if (_info && details != null && discover != null && !wide)
                       _ArtworkLinks(
                         work: details,
                         author: author,
                         onDiscover: discover,
                       ),
                     Expanded(
-                      child: pages.isNotEmpty
-                          ? PageView.builder(
-                              controller: _controller,
-                              physics: const NeverScrollableScrollPhysics(),
-                              onPageChanged: (page) =>
-                                  _pageChanged(page, details),
-                              itemCount: pages.length,
-                              itemBuilder: (context, index) => Padding(
-                                padding: const EdgeInsets.fromLTRB(
-                                  28,
-                                  6,
-                                  28,
-                                  6,
-                                ),
-                                child: ClipRect(
-                                  child: InteractiveViewer(
-                                    minScale: 1,
-                                    maxScale: 6,
-                                    child: GalleryImage(
-                                      picture: pages[index],
-                                      fit: BoxFit.contain,
-                                      showErrors: true,
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Expanded(
+                            child: pages.isNotEmpty
+                                ? PageView.builder(
+                                    controller: _controller,
+                                    physics:
+                                        const NeverScrollableScrollPhysics(),
+                                    onPageChanged: (page) =>
+                                        _pageChanged(page, details),
+                                    itemCount: pages.length,
+                                    itemBuilder: (context, index) => Padding(
+                                      padding: const EdgeInsets.fromLTRB(
+                                        28,
+                                        6,
+                                        28,
+                                        6,
+                                      ),
+                                      child: ClipRect(
+                                        child: InteractiveViewer(
+                                          minScale: 1,
+                                          maxScale: 6,
+                                          child: GalleryImage(
+                                            picture: pages[index],
+                                            fit: BoxFit.contain,
+                                            showErrors: true,
+                                          ),
+                                        ),
+                                      ),
                                     ),
+                                  )
+                                : Center(
+                                    child:
+                                        snapshot.hasError &&
+                                            snapshot.connectionState ==
+                                                ConnectionState.done
+                                        ? _pageError(snapshot.error!)
+                                        : const CircularProgressIndicator(),
                                   ),
+                          ),
+                          if (wide &&
+                              _info &&
+                              details != null &&
+                              discover != null)
+                            Container(
+                              width: 276,
+                              margin: const EdgeInsets.only(
+                                right: 14,
+                                bottom: 10,
+                              ),
+                              decoration: BoxDecoration(
+                                color: theme.colorScheme.surfaceContainer,
+                                borderRadius: BorderRadius.circular(20),
+                              ),
+                              child: SingleChildScrollView(
+                                padding: const EdgeInsets.all(18),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      '作品信息',
+                                      style: theme.textTheme.labelLarge
+                                          ?.copyWith(
+                                            color: theme.colorScheme.primary,
+                                          ),
+                                    ),
+                                    const SizedBox(height: 12),
+                                    SelectableText('ID  ${details.id}'),
+                                    if (details.width > 0 && details.height > 0)
+                                      Text(
+                                        '${details.width} × ${details.height}   ·   ${pages.length} 页',
+                                      ),
+                                    const Divider(height: 30),
+                                    _ArtworkLinks(
+                                      work: details,
+                                      author: author,
+                                      onDiscover: discover,
+                                      panel: true,
+                                    ),
+                                  ],
                                 ),
                               ),
-                            )
-                          : Center(
-                              child:
-                                  snapshot.hasError &&
-                                      snapshot.connectionState ==
-                                          ConnectionState.done
-                                  ? _pageError(snapshot.error!)
-                                  : const CircularProgressIndicator(),
                             ),
+                        ],
+                      ),
                     ),
                     if (snapshot.data case final content?
                         when content.thumbnails.length > 1)
@@ -348,8 +406,9 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
                         (pages.length > 1 || widget.work is PixivWork))
                       Padding(
                         padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
+                        child: Wrap(
+                          alignment: WrapAlignment.center,
+                          crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
                             IconButton(
                               onPressed: _page > 0
@@ -372,6 +431,11 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
                               tooltip: '下一页',
                               icon: const Icon(Icons.chevron_right_rounded),
                             ),
+                            if (details != null &&
+                                widget.bookmarkAction != null)
+                              widget.bookmarkAction!(details),
+                            if (widget.work is PixivWork)
+                              widget.buildAction(_page, pages.length),
                           ],
                         ),
                       ),
@@ -392,9 +456,11 @@ class _ArtworkLinks extends StatelessWidget {
     required this.work,
     required this.author,
     required this.onDiscover,
+    this.panel = false,
   });
 
   final PixivWork work;
+  final bool panel;
   final String author;
   final ValueChanged<PixivDiscovery> onDiscover;
 
@@ -402,11 +468,13 @@ class _ArtworkLinks extends StatelessWidget {
   Widget build(BuildContext context) {
     final authorLabel = author.isEmpty ? work.authorId : author;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(52, 0, 22, 6),
+      padding: panel
+          ? EdgeInsets.zero
+          : const EdgeInsets.fromLTRB(52, 0, 22, 6),
       child: Align(
         alignment: Alignment.centerLeft,
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxHeight: 100),
+          constraints: BoxConstraints(maxHeight: panel ? double.infinity : 100),
           child: SingleChildScrollView(
             child: Wrap(
               spacing: 8,
@@ -420,6 +488,16 @@ class _ArtworkLinks extends StatelessWidget {
                     title: '作者 · $authorLabel',
                     icon: const Icon(Icons.person_outline_rounded, size: 16),
                   ),
+                _chip(
+                  label: '相似作品',
+                  kind: PixivFeedKind.similar,
+                  query: work.id,
+                  title: '相似作品 · ${work.title}',
+                  icon: const Icon(
+                    Icons.auto_awesome_mosaic_outlined,
+                    size: 16,
+                  ),
+                ),
                 for (final tag in work.tags)
                   _chip(
                     label: '#$tag',
@@ -446,7 +524,7 @@ class _ArtworkLinks extends StatelessWidget {
     child: ActionChip(
       avatar: icon,
       label: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 205),
+        constraints: BoxConstraints(maxWidth: panel ? 164 : 205),
         child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
       ),
       onPressed: () => onDiscover((kind: kind, query: query, title: title)),

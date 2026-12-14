@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -26,11 +26,43 @@ from .pixiv import (
 _ILLUSTRATION_RANKS = {"daily", "weekly", "monthly", "rookie", "daily_r18", "weekly_r18"}
 _COMBINED_RANKS = {"original", "male", "female", "male_r18", "female_r18"}
 RANKING_MODES = _ILLUSTRATION_RANKS | _COMBINED_RANKS
+_SEARCH_TYPES = {
+    "illustrations": ("illustrations", "illust", "illust"),
+    "manga": ("manga", "manga", "manga"),
+    "all": ("artworks", "all", "illustManga"),
+}
 
 
 class PixivRankingRestricted(OSError):
     def __init__(self):
         super().__init__("当前 Pixiv 账号无法访问此 R-18 榜单。请在 Pixiv 网页查看账号的显示设置。")
+
+
+@dataclass(frozen=True)
+class PixivSearchFilters:
+    work_type: str = "illustrations"
+    exact_tag: bool = False
+    start: date | None = None
+    end: date | None = None
+
+    @classmethod
+    def from_wire(cls, value):
+        if value is None:
+            return cls()
+        if not isinstance(value, dict):
+            raise ValueError("无效的 Pixiv 搜索筛选。")
+        work_type = value.get("type", "illustrations")
+        exact_tag = value.get("exactTag", False)
+        if not isinstance(work_type, str) or work_type not in _SEARCH_TYPES or type(exact_tag) is not bool:
+            raise ValueError("无效的 Pixiv 作品类型或标签筛选。")
+        try:
+            start = date.fromisoformat(value["start"]) if value.get("start") is not None else None
+            end = date.fromisoformat(value["end"]) if value.get("end") is not None else None
+        except (ValueError, TypeError) as error:
+            raise ValueError("无效的 Pixiv 搜索日期。") from error
+        if start is not None and end is not None and start > end:
+            raise ValueError("起始日期应早于或等于结束日期。")
+        return cls(work_type, exact_tag, start, end)
 
 
 @dataclass
@@ -45,6 +77,7 @@ class PixivItem(ImageItem):
     fallback_url: str = ""
     thumbnail_url: str = ""
     page_index: int = 0
+    bookmarked: bool | None = None
 
     @property
     def name(self):
@@ -174,14 +207,14 @@ class PixivGallery:
         if restricted_ranking and result.get("status") == 403:
             raise PixivRankingRestricted()
         if result.get("missingToken"):
-            raise OSError("无法获取 Pixiv 收藏凭据，请重试或使用 Edge 重新登录。")
+            raise OSError("无法获取 Pixiv 操作凭据，请重试或使用 Edge 重新登录。")
         if result.get("status") or result.get("error") or result.get("redirect"):
             if bookmark_post is not None:
-                raise OSError("Pixiv 未接受收藏操作，请检查登录状态后重试。")
+                raise OSError("Pixiv 未接受操作，请检查登录状态后重试。")
             raise OSError("无法读取 Pixiv 列表，请检查访问权限。")
         return result
 
-    def works(self, query: str, page: int, kind: str | None = None):
+    def works(self, query: str, page: int, kind: str | None = None, *, filters: PixivSearchFilters | None = None):
         kind = kind or ("search" if query else "daily")
         restricted = kind in RANKING_MODES and kind.endswith("_r18")
         landing = "/bookmark.php" if restricted else "/ranking.php?mode=daily&content=illust"
@@ -189,15 +222,8 @@ class PixivGallery:
             if kind == "author":
                 rows, more = self._author_works(browser, query, page)
             elif kind in {"search", "tag"}:
-                exact_tag = kind == "tag"
-                params = urlencode({"word": query, "order": "date_d", "mode": "all", "p": page,
-                                    "s_mode": "s_tag_full" if exact_tag else "s_tag",
-                                    "type": "all" if exact_tag else "illust"})
-                endpoint = "artworks" if exact_tag else "illustrations"
-                result = self._list_json(browser, f"/ajax/search/{endpoint}/{quote(query, safe='')}?{params}")
-                search = (result.get("body") or {}).get("illustManga" if exact_tag else "illust") or {}
-                rows = search.get("data", [])
-                more = len(rows) >= 60 and int(search.get("total") or page * 60 + 1) > page * 60
+                criteria = PixivSearchFilters("all", exact_tag=True) if kind == "tag" else filters or PixivSearchFilters()
+                rows, more = self._search_works(browser, query, page, criteria)
             else:
                 if kind not in RANKING_MODES:
                     raise ValueError("未知的 Pixiv 榜单类型。")
@@ -212,6 +238,54 @@ class PixivGallery:
                     raise OSError("Pixiv 返回的榜单与所选类型不符，请重试。")
                 more = bool(result.get("next"))
         return self._list_items(rows), more
+
+    def similar(self, work, remaining=None):
+        if not isinstance(work, str) or not re.fullmatch(_ID, work):
+            raise ValueError("无效的 Pixiv 作品 ID。")
+        size = 24
+        if remaining is None:
+            path = f"/ajax/illust/{work}/recommend/init?limit={size}"
+        else:
+            if not isinstance(remaining, list) or not remaining or any(
+                not isinstance(value, str) or not re.fullmatch(_ID, value) for value in remaining
+            ):
+                raise ValueError("无效的相似作品续页。")
+            batch = remaining[:size]
+            path = "/ajax/illust/recommend/illusts?" + urlencode({"illust_ids[]": batch}, doseq=True)
+        with self._list_tab() as browser:
+            body = self._list_json(browser, path).get("body")
+        if not isinstance(body, dict) or not isinstance(body.get("illusts"), list):
+            raise OSError("无法读取相似作品，请重试。")
+        rows = {str(row.get("id")): row for row in body["illusts"] if isinstance(row, dict)}
+        rows.pop(work, None)
+        if remaining is None:
+            ids = body.get("nextIds", [])
+            if not isinstance(ids, list):
+                raise OSError("无法读取相似作品的下一页，请重试。")
+            seen = set(rows) | {work}
+            rest = list(dict.fromkeys(str(i) for i in ids
+                                      if re.fullmatch(_ID, str(i)) and str(i) not in seen))
+            return self._list_items(rows.values()), rest
+        return self._list_items(rows[i] for i in batch if i in rows), remaining[size:]
+
+    def _search_works(self, browser, query, page, filters):
+        endpoint, work_type, result_key = _SEARCH_TYPES[filters.work_type]
+        params = {
+            "word": query, "order": "date_d", "mode": "all", "p": page, "type": work_type,
+            "s_mode": "s_tag_full" if filters.exact_tag else "s_tag",
+        }
+        if filters.start is not None:
+            params["scd"] = filters.start.isoformat()
+        if filters.end is not None:
+            params["ecd"] = filters.end.isoformat()
+        path = f"/ajax/search/{endpoint}/{quote(query, safe='')}?{urlencode(params)}"
+        body = self._list_json(browser, path).get("body")
+        search = body.get(result_key) if isinstance(body, dict) else None
+        rows = search.get("data") if isinstance(search, dict) else None
+        total = search.get("total") if isinstance(search, dict) else None
+        if not isinstance(rows, list) or type(total) is not int or total < 0:
+            raise OSError("Pixiv 返回的搜索结果不完整，请重试。")
+        return rows, total > page * 60
 
     @staticmethod
     def _own_user(browser):
@@ -241,6 +315,12 @@ class PixivGallery:
             owner = self._own_user(browser)
             if expected_owner != owner:
                 page = 1
+            if kind == "recommendations":
+                items = self._recommendations(browser)
+                return owner, page, items, bool(items)
+            if kind == "followUpdates":
+                items, more = self._follow_updates(browser, page)
+                return owner, page, items, more
             offset = (page - 1) * size
             params = urlencode({"tag": "", "offset": offset, "limit": size,
                                 "rest": "hide" if visibility == "private" else "show"})
@@ -252,6 +332,83 @@ class PixivGallery:
             raise OSError("Pixiv 返回的账号列表不完整，请重试。")
         items = self._list_items(rows) if bookmarks else self._artists(rows)
         return owner, page, items, bool(rows) and offset + len(rows) < total
+
+    def _recommendations(self, browser):
+        body = self._list_json(browser, "/ajax/discovery/artworks?mode=all&limit=30", fresh=True).get("body")
+        recommendations = body.get("recommendedIllusts") if isinstance(body, dict) else None
+        thumbnails = body.get("thumbnails") if isinstance(body, dict) else None
+        rows = thumbnails.get("illust") if isinstance(thumbnails, dict) else None
+        if not isinstance(recommendations, list) or not isinstance(rows, list):
+            raise OSError("Pixiv 返回的推荐列表不完整，请重试。")
+        items = {item.work_id: item for item in self._list_items(rows)}
+        ids = dict.fromkeys(str(row.get("illustId")) for row in recommendations if isinstance(row, dict))
+        ordered = [items[key] for key in ids if key in items]
+        if recommendations and not ordered:
+            raise OSError("本批没有可浏览的推荐作品，请重试。")
+        return ordered
+
+    def _profile(self, browser, author, owner):
+        data = self._list_json(browser, f"/ajax/user/{author}?full=1", fresh=True).get("body")
+        if (not isinstance(data, dict) or str(data.get("userId")) != author
+                or not isinstance(data.get("name"), str) or type(data.get("isFollowed")) is not bool):
+            raise OSError("无法确认作者资料和关注状态，请刷新。")
+        return {"id": author, "name": data["name"], "owner": owner,
+                "avatar": _image_url(data.get("imageBig")) or _image_url(data.get("image")),
+                "bio": str(data.get("comment") or "").strip(), "followed": data["isFollowed"]}
+
+    def profile_info(self, author):
+        try:
+            with self._list_tab("/bookmark.php") as browser:
+                return self._profile(browser, author, self._own_user(browser))
+        except PixivLoginRequired:
+            with self._list_tab() as browser:
+                return self._profile(browser, author, None)
+
+    def set_follow(self, author, expected_owner, visibility):
+        with self._list_tab("/bookmark.php") as browser:
+            owner = self._own_user(browser)
+            if owner != expected_owner or owner == author:
+                raise ValueError("请核对当前账号和作者后刷新。")
+            before = self._profile(browser, author, owner)
+            adding = visibility is not None
+            if before["followed"] == adding:
+                return before
+            if adding:
+                path = "/bookmark_add.php"
+                params = {"mode": "add", "type": "user", "user_id": author, "tag": "",
+                          "restrict": int(visibility == "private"), "format": "json"}
+            else:
+                path = "/rpc_group_setting.php"
+                params = {"mode": "del", "type": "bookuser", "id": author}
+            try:
+                self._list_json(browser, path, bookmark_post=("application/x-www-form-urlencoded", urlencode(params)))
+            except PixivLoginRequired:
+                raise
+            except OSError:
+                # Legacy endpoints may return non-JSON even for a successful change.
+                result = self._profile(browser, author, owner)
+                if result["followed"] != adding:
+                    raise
+                return result
+            result = self._profile(browser, author, owner)
+            if result["followed"] != adding:
+                raise OSError("Pixiv 未确认关注状态变化，请刷新后重试。")
+            return result
+
+    def _follow_updates(self, browser, page):
+        params = urlencode({"mode": "all", "p": page})
+        body = self._list_json(browser, f"/ajax/follow_latest/illust?{params}", fresh=True).get("body")
+        if not isinstance(body, dict):
+            raise OSError("Pixiv 返回的关注动态不完整，请重试。")
+        pagination, thumbnails = body.get("page"), body.get("thumbnails")
+        ids = pagination.get("ids") if isinstance(pagination, dict) else None
+        last = pagination.get("isLastPage") if isinstance(pagination, dict) else None
+        rows = thumbnails.get("illust") if isinstance(thumbnails, dict) else None
+        if not isinstance(ids, list) or type(last) is not bool or not isinstance(rows, list):
+            raise OSError("Pixiv 返回的关注动态不完整，请重试。")
+        items = {item.work_id: item for item in self._list_items(rows)}
+        ordered = [items[work] for work in dict.fromkeys(map(str, ids)) if work in items]
+        return ordered, not last
 
     def _bookmark_state(self, browser, owner, work):
         body = self._list_json(browser, f"/ajax/illust/{work}", fresh=True).get("body")
@@ -362,6 +519,7 @@ class PixivGallery:
                 date = 0
             items.append(PixivItem(
                 path=self._cache_path(thumbnail), work_id=work, title=row.get("title") or work,
+                bookmarked=isinstance(row["bookmarkData"], dict) if "bookmarkData" in row else None,
                 author=row.get("userName") or row.get("user_name") or "",
                 page_count=int(row.get("pageCount") or row.get("illust_page_count") or 1),
                 image_url=thumbnail, fallback_url=cover if thumbnail != cover else "",

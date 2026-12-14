@@ -1,11 +1,32 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+
 import 'app_storage.dart';
 
 enum GallerySource { pixiv, local }
 
-class GalleryLayouts {
+enum GalleryOption { collapsed, compact, hideTitles, hideFeature, hideInfo }
+
+class GalleryLayouts extends ChangeNotifier {
+  final _options = <GalleryOption>{};
+  int _accent = 0;
+  int get accent => _accent;
+  bool enabled(GalleryOption option) => _options.contains(option);
+
+  Future<void> change(GalleryOption option) {
+    if (!_options.remove(option)) _options.add(option);
+    notifyListeners();
+    return _save();
+  }
+
+  Future<void> setAccent(int value) {
+    _accent = value;
+    notifyListeners();
+    return _save();
+  }
+
   GalleryLayouts() : _file = null;
   GalleryLayouts._persistent(this._file);
 
@@ -19,6 +40,13 @@ class GalleryLayouts {
     try {
       final data = jsonDecode(await file.readAsString());
       if (data is Map<String, dynamic>) {
+        if (data['accent'] case final int accent
+            when accent >= 0 && accent < 3) {
+          layouts._accent = accent;
+        }
+        for (final option in GalleryOption.values) {
+          if (data[option.name] == true) layouts._options.add(option);
+        }
         for (final source in GallerySource.values) {
           if (data[source.name] case final bool masonry) {
             layouts._masonry[source] = masonry;
@@ -37,11 +65,17 @@ class GalleryLayouts {
 
   Future<void> toggle(GallerySource source) {
     _masonry[source] = !masonry(source);
+    return _save();
+  }
+
+  Future<void> _save() {
     final file = _file;
     if (file == null) return Future.value();
-    final data = jsonEncode(
-      _masonry.map((source, value) => MapEntry(source.name, value)),
-    );
+    final data = jsonEncode({
+      ..._masonry.map((source, value) => MapEntry(source.name, value)),
+      'accent': _accent,
+      for (final option in _options) option.name: true,
+    });
     final write = _writing.then((_) => replaceStateFile(file, data));
     _writing = write.catchError((Object _) {});
     return write;

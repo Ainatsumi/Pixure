@@ -5,13 +5,18 @@ import 'package:flutter/services.dart';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'artist_header.dart';
 import 'bookmark_action.dart';
 import 'gallery_entry.dart';
+import 'download_queue.dart';
 import 'gallery_image.dart';
+import 'gallery_chrome.dart';
+import 'gallery_tile.dart';
 import 'gallery_layouts.dart';
 import 'local_library.dart';
 import 'pixiv_history.dart';
 import 'pixiv_source.dart';
+import 'search_filters.dart';
 import 'viewer.dart';
 
 class GalleryHome extends StatefulWidget {
@@ -20,6 +25,7 @@ class GalleryHome extends StatefulWidget {
     required this.localLibrary,
     required this.layouts,
     this.history,
+    this.downloads,
     super.key,
   }) : _discovery = null,
        _sharedSession = null,
@@ -32,12 +38,14 @@ class GalleryHome extends StatefulWidget {
     required this.source,
     required this.localLibrary,
     required this.layouts,
-  }) : history = null;
+  }) : history = null,
+       downloads = null;
 
   final PixivSource source;
   final LocalLibrary localLibrary;
   final GalleryLayouts layouts;
   final PixivHistory? history;
+  final DownloadQueue? downloads;
   final PixivDiscovery? _discovery;
   final _GallerySession? _sharedSession;
   final String? _returnLabel;
@@ -51,17 +59,20 @@ class _PixivFeed {
     this.kind,
     this.title, {
     this.query = '',
+    this.searchFilters = defaultPixivSearchFilters,
     this.visibility = PixivVisibility.public,
   });
 
   final PixivFeedKind kind;
   final String title;
   final String query;
+  final PixivSearchFilters searchFilters;
   final PixivVisibility visibility;
   var scroll = ScrollController(keepScrollOffset: false);
   List<GalleryEntry> entries = [];
   GalleryEntry? selected;
   ({int page, Object error})? failure;
+  List<String>? remainingSimilarIds;
   var page = 0;
   var loading = false;
   var more = false;
@@ -69,17 +80,6 @@ class _PixivFeed {
   var bookmarkOffsetsChanged = false;
 }
 
-typedef _DownloadRequest = ({
-  PixivWork work,
-  String? directory,
-  int? pageIndex,
-});
-typedef _DownloadTask = ({
-  _DownloadRequest request,
-  PixivDownloadProgress progress,
-  String? savedFolder,
-  Object? error,
-});
 typedef _BookmarkChange = ({
   PixivWork work,
   PixivBookmark before,
@@ -87,10 +87,11 @@ typedef _BookmarkChange = ({
 });
 
 class _GallerySession extends ChangeNotifier {
-  _GallerySession(this.history);
+  _GallerySession(this.history, this.download);
 
   final PixivHistory history;
-  final download = ValueNotifier<_DownloadTask?>(null);
+  final DownloadQueue download;
+  bool hideStatus = false;
   String? directory;
   PixivLoginStatus? loginStatus;
   var loginCheckId = 0;
@@ -98,17 +99,15 @@ class _GallerySession extends ChangeNotifier {
   var loggingIn = false;
   String? personalOwner;
   var personalVerified = false;
+  ArtistProfile? followChange;
   _BookmarkChange? bookmarkChange;
+  final knownBookmarks = <String, bool>{};
   var _disposed = false;
 
   void update(VoidCallback change) {
     if (_disposed) return;
     change();
     notifyListeners();
-  }
-
-  void setDownload(_DownloadTask? task) {
-    if (!_disposed) download.value = task;
   }
 
   @override
@@ -126,7 +125,10 @@ class _GalleryHomeState extends State<GalleryHome> {
   final _localScroll = ScrollController();
   late final _session =
       widget._sharedSession ??
-      _GallerySession(widget.history ?? PixivHistory());
+      _GallerySession(
+        widget.history ?? PixivHistory(),
+        widget.downloads ?? DownloadQueue(widget.source),
+      );
   final _rankings = {
     for (final kind in PixivFeedKind.values)
       if (kind.rankingLabel case final label?)
@@ -137,7 +139,17 @@ class _GalleryHomeState extends State<GalleryHome> {
   late _PixivFeed _beforeHistory;
   var _openedHistory = false;
   var _clearingHistory = false;
+  ArtistProfile? _seenFollowChange;
+  var _profileRevision = 0;
   final _personalFeeds = {
+    (PixivFeedKind.recommendations, PixivVisibility.public): _PixivFeed(
+      PixivFeedKind.recommendations,
+      '为你推荐',
+    ),
+    (PixivFeedKind.followUpdates, PixivVisibility.public): _PixivFeed(
+      PixivFeedKind.followUpdates,
+      '关注动态',
+    ),
     for (final visibility in PixivVisibility.values) ...{
       (PixivFeedKind.bookmarks, visibility): _PixivFeed(
         PixivFeedKind.bookmarks,
@@ -158,8 +170,12 @@ class _GalleryHomeState extends State<GalleryHome> {
   var _observedLoginCheck = 0;
   late _PixivFeed _feed;
   _PixivFeed? _lastSearch;
+  var _searchFilters = defaultPixivSearchFilters;
   Object? _artworkLookup;
-  var _preview = true;
+  var _preview = false;
+  var _peek = false;
+  final _searchHistory = <String>[];
+
   var _source = GallerySource.pixiv;
   var _openingFolder = false;
   var _localLoading = false;
@@ -172,11 +188,8 @@ class _GalleryHomeState extends State<GalleryHome> {
 
   bool get _related => widget._discovery != null;
   bool get _loggingIn => _session.loggingIn;
-  bool get _canDownload =>
-      !_loggingIn && !_isDownloading(_session.download.value);
-
-  bool _isDownloading(_DownloadTask? task) =>
-      task != null && task.savedFolder == null && task.error == null;
+  bool get _canDownload => !_loggingIn;
+  DownloadQueue get _queue => _session.download;
   String get _loginLabel {
     if (_session.loggingIn) return '等待登录';
     if (_session.loginRequired &&
@@ -215,7 +228,10 @@ class _GalleryHomeState extends State<GalleryHome> {
         ? _ranking
         : _PixivFeed(discovery.kind, discovery.title, query: discovery.query);
     _session.addListener(_sessionChanged);
-    if (!_related) _syncHistory();
+    if (!_related) {
+      _syncHistory();
+      _queue.onLoginRequired = _requireLogin;
+    }
     unawaited(_load(_feed));
     if (widget._sharedSession == null) unawaited(_checkLogin());
   }
@@ -225,10 +241,47 @@ class _GalleryHomeState extends State<GalleryHome> {
       if (!_related) _syncHistory();
       if (_observedLoginCheck != _session.loginCheckId) {
         _observedLoginCheck = _session.loginCheckId;
+        if (!_related &&
+            _session.personalOwner == null &&
+            !_session.personalVerified &&
+            _personalFeeds.values.any((feed) => feed.page > 0)) {
+          _resetPersonalFeeds();
+        }
         for (final feed in _rankings.values.where(
           (feed) => feed.kind.isAgeRestricted,
         )) {
           _discardRestrictedRanking(feed);
+        }
+      }
+      final follow = _session.followChange;
+      if (follow != null && !identical(follow, _seenFollowChange)) {
+        _seenFollowChange = follow;
+        if (!_related && _session.personalOwner != null) {
+          if (_session.personalOwner != follow.owner) {
+            _resetPersonalFeeds();
+            _session.personalVerified = false;
+            _session.loginCheckId++;
+          } else {
+            for (final feed in _personalFeeds.values.where(
+              (f) => f.kind == PixivFeedKind.following,
+            )) {
+              feed.bookmarkRevision++;
+              if (follow.followed) {
+                // Existing profiles do not expose visibility. Re-read both scopes.
+                feed.page = 0;
+                feed.failure = null;
+                feed.entries = [];
+                feed.selected = null;
+                feed.more = false;
+              } else {
+                feed.entries = feed.entries
+                    .where((e) => e.id != follow.artist.id)
+                    .toList();
+                if (feed.selected?.id == follow.artist.id) feed.selected = null;
+                feed.bookmarkOffsetsChanged = true;
+              }
+            }
+          }
         }
       }
       final change = _session.bookmarkChange;
@@ -321,6 +374,7 @@ class _GalleryHomeState extends State<GalleryHome> {
   void _switchSource(GallerySource source) {
     if (source == _source) return;
     setState(() {
+      _peek = false;
       _source = source;
       _artworkLookup = null;
     });
@@ -355,6 +409,7 @@ class _GalleryHomeState extends State<GalleryHome> {
   void _refresh() {
     if (_isHistory) return;
     if (!_isLocal) {
+      if (_feed.kind == PixivFeedKind.author) _profileRevision++;
       unawaited(_load(_feed));
     } else if (_localRoot case final String folder when !_localLoading) {
       unawaited(_scanFolder(folder));
@@ -390,8 +445,19 @@ class _GalleryHomeState extends State<GalleryHome> {
                   revision != feed.bookmarkRevision))) {
         return;
       }
-      final online = personal == null
-          ? await widget.source.works(feed.query, page, kind: feed.kind)
+      final similar = feed.kind == PixivFeedKind.similar
+          ? await widget.source.similar(
+              feed.query,
+              page == 1 ? null : feed.remainingSimilarIds,
+            )
+          : null;
+      final online = personal == null && similar == null
+          ? await widget.source.works(
+              feed.query,
+              page,
+              kind: feed.kind,
+              filters: feed.searchFilters,
+            )
           : null;
       if (!mounted ||
           (feed.kind.needsAccount && loginCheck != _session.loginCheckId)) {
@@ -403,16 +469,39 @@ class _GalleryHomeState extends State<GalleryHome> {
       final unique = <String, GalleryEntry>{
         if (actualPage > 1 && !ownerChanged && !rebuild)
           for (final entry in feed.entries) entry.id: entry,
-        for (final entry in personal?.entries ?? online!.works) entry.id: entry,
+        for (final entry
+            in personal?.entries ?? similar?.works ?? online!.works)
+          entry.id: entry,
       };
+      if (feed.kind == PixivFeedKind.recommendations &&
+          !ownerChanged &&
+          actualPage > 1 &&
+          unique.length == feed.entries.length) {
+        throw const PixivException('本批推荐没有新作品，请稍后重试。');
+      }
       setState(() {
         if (ownerChanged) _resetPersonalFeeds();
+        for (final work
+            in (personal?.entries ?? similar?.works ?? online!.works)
+                .whereType<PixivWork>()) {
+          if (feed.kind == PixivFeedKind.bookmarks || work.bookmarked != null) {
+            _session.knownBookmarks[work.id] =
+                feed.kind == PixivFeedKind.bookmarks || work.bookmarked == true;
+          }
+        }
         feed.entries = unique.values.toList();
         feed.selected = unique[feed.selected?.id];
-        feed.more = personal?.more ?? online!.more;
+        feed.remainingSimilarIds = similar?.remaining;
+        feed.more =
+            personal?.more ?? similar?.remaining.isNotEmpty ?? online!.more;
         feed.page = actualPage;
         feed.bookmarkOffsetsChanged = false;
       });
+      if (feed.kind == PixivFeedKind.recommendations &&
+          actualPage == 1 &&
+          feed.scroll.hasClients) {
+        feed.scroll.jumpTo(0);
+      }
       if (personal != null || feed.kind.isAgeRestricted) {
         _session.update(() {
           if (personal != null) {
@@ -491,6 +580,7 @@ class _GalleryHomeState extends State<GalleryHome> {
   }
 
   void _resetPersonalFeeds() {
+    _session.knownBookmarks.clear();
     for (final feed in _personalFeeds.values) {
       final previous = feed.scroll;
       feed.scroll = ScrollController(keepScrollOffset: false);
@@ -507,7 +597,11 @@ class _GalleryHomeState extends State<GalleryHome> {
   void _showFeed(_PixivFeed feed) {
     _search.text = feed.kind == PixivFeedKind.search ? feed.query : '';
     setState(() {
+      _peek = false;
       _feed = feed;
+      if (feed.kind == PixivFeedKind.search) {
+        _searchFilters = feed.searchFilters;
+      }
       if (!feed.kind.isPersonal && feed != _history) _browseFeed = feed;
       _artworkLookup = null;
     });
@@ -577,9 +671,10 @@ class _GalleryHomeState extends State<GalleryHome> {
   }
 
   void _showPersonal(PixivFeedKind kind, [PixivVisibility? visibility]) {
-    final scope =
-        visibility ?? _personalVisibility[kind] ?? PixivVisibility.public;
-    _personalVisibility[kind] = scope;
+    final scope = kind.hasPersonalVisibility
+        ? visibility ?? _personalVisibility[kind] ?? PixivVisibility.public
+        : PixivVisibility.public;
+    if (kind.hasPersonalVisibility) _personalVisibility[kind] = scope;
     final feed = _personalFeeds[(kind, scope)]!;
     _showFeed(feed);
     if (feed.failure == null &&
@@ -603,6 +698,7 @@ class _GalleryHomeState extends State<GalleryHome> {
   }
 
   void _showRanking(_PixivFeed feed) {
+    _switchSource(GallerySource.pixiv);
     _ranking = feed;
     _showFeed(feed);
   }
@@ -624,19 +720,45 @@ class _GalleryHomeState extends State<GalleryHome> {
     }
   }
 
+  bool _isArtworkReference(String value) =>
+      RegExp(r'^[0-9]+$').hasMatch(value) ||
+      RegExp(
+        r'^(?:https?:|www\.|pixiv\.net\b)|://',
+        caseSensitive: false,
+      ).hasMatch(value);
+
+  Future<void> _editSearchFilters() async {
+    final filters = await showDialog<PixivSearchFilters>(
+      context: context,
+      builder: (context) => SearchFiltersDialog(filters: _searchFilters),
+    );
+    if (!mounted || filters == null) return;
+    setState(() => _searchFilters = filters);
+    final entered = _search.text.trim();
+    if (entered.isNotEmpty && !_isArtworkReference(entered)) {
+      _searchKeyword(entered);
+    } else if (_feed.kind == PixivFeedKind.search) {
+      _searchKeyword(_feed.query);
+    }
+  }
+
   void _submitSearch(String input) {
     final value = input.trim();
-    if (RegExp(r'^[0-9]+$').hasMatch(value) ||
-        RegExp(
-          r'^(?:https?:|www\.|pixiv\.net\b)|://',
-          caseSensitive: false,
-        ).hasMatch(value)) {
+    if (_isArtworkReference(value)) {
       unawaited(_openArtwork(value));
-      return;
-    }
-    if (value.isEmpty) {
+    } else if (value.isEmpty) {
       _showRanking(_ranking);
-    } else if (value == _lastSearch?.query) {
+    } else {
+      _searchKeyword(value);
+    }
+  }
+
+  void _searchKeyword(String value) {
+    _searchHistory.remove(value);
+    _searchHistory.insert(0, value);
+    if (_searchHistory.length > 10) _searchHistory.removeLast();
+    if (value == _lastSearch?.query &&
+        _searchFilters == _lastSearch?.searchFilters) {
       _showFeed(_lastSearch!);
     } else {
       final previous = _lastSearch;
@@ -644,6 +766,7 @@ class _GalleryHomeState extends State<GalleryHome> {
         PixivFeedKind.search,
         '搜索 · $value',
         query: value,
+        searchFilters: _searchFilters,
       );
       _showFeed(feed);
       previous?.scroll.dispose();
@@ -722,6 +845,7 @@ class _GalleryHomeState extends State<GalleryHome> {
 
   void _requireLogin() {
     _session.update(() {
+      _session.knownBookmarks.clear();
       _session.loginCheckId++;
       _session.loginRequired = true;
       _session.loginStatus = PixivLoginStatus.signedOut;
@@ -732,6 +856,7 @@ class _GalleryHomeState extends State<GalleryHome> {
   Future<bool> _openLogin() async {
     if (_loggingIn) return false;
     _session.update(() {
+      _session.knownBookmarks.clear();
       _session.loginCheckId++;
       _session.loggingIn = true;
       _session.personalVerified = false;
@@ -770,149 +895,179 @@ class _GalleryHomeState extends State<GalleryHome> {
     }
   }
 
-  Future<void> _download(PixivWork work, {int? pageIndex}) => _runDownload((
-    work: work,
-    directory: _session.directory,
-    pageIndex: pageIndex,
-  ));
-
-  Future<void> _runDownload(_DownloadRequest request) async {
+  Future<void> _download(PixivWork work, {int? pageIndex}) async {
     if (!_canDownload) return;
-    PixivDownloadProgress latest = (
-      done: 0,
-      total: request.pageIndex == null ? 0 : 1,
-      folder: null,
-    );
-    void update({String? savedFolder, Object? error}) => _session.setDownload((
-      request: request,
-      progress: latest,
-      savedFolder: savedFolder,
-      error: error,
-    ));
-    update();
-    try {
-      final location = await widget.source.download(
-        request.work,
-        directory: request.directory,
-        pageIndex: request.pageIndex,
-        onProgress: (progress) {
-          latest = progress;
-          update();
-        },
-      );
-      update(savedFolder: location);
-    } catch (error) {
-      if (error is PixivException && error.requiresLogin) {
-        _requireLogin();
-      }
-      update(error: error);
+    _session.hideStatus = false;
+    if (!_queue.add(work, _session.directory, pageIndex)) {
+      _showQueue();
+    } else if (_queue.current?.work.id != work.id ||
+        _queue.current?.pageIndex != pageIndex) {
+      _notice('已加入下载队列 · ${work.title}');
     }
   }
 
-  Future<void> _retryDownload(_DownloadTask task) async {
-    if (!_canDownload || _session.download.value != task) return;
-    if (_needsLogin(task.error!) && !await _openLogin()) return;
-    if (mounted && _session.download.value == task) {
-      await _runDownload(task.request);
+  Future<void> _retryDownload(DownloadTask task) async {
+    if (!_canDownload) return;
+    if (task.error case final PixivException error when error.requiresLogin) {
+      if (_session.loginStatus != PixivLoginStatus.signedIn &&
+          !await _openLogin()) {
+        return;
+      }
     }
+    if (!mounted) return;
+    _session.hideStatus = false;
+    _queue.retry(task);
+  }
+
+  void _showQueue() {
+    showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('下载队列'),
+        content: SizedBox(
+          width: 660,
+          height: 420,
+          child: ListenableBuilder(
+            listenable: Listenable.merge([_queue, _session]),
+            builder: (context, _) => Column(
+              children: [
+                if (_queue.saveFailed) const Text('队列读写异常，重启后可能无法恢复全部任务。'),
+                Expanded(
+                  child: _queue.tasks.isEmpty
+                      ? const Center(child: Text('暂无下载任务'))
+                      : ListView.separated(
+                          itemCount: _queue.tasks.length,
+                          separatorBuilder: (_, _) => const Divider(),
+                          itemBuilder: (_, i) =>
+                              _taskRow(_queue.tasks[i], inQueue: true),
+                        ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
   }
 
   Widget _downloadStatus() => ListenableBuilder(
-    listenable: Listenable.merge([_session, _session.download]),
+    listenable: Listenable.merge([_session, _queue]),
     builder: (context, _) {
-      final task = _session.download.value;
-      if (task == null) return const SizedBox.shrink();
-      final running = _isDownloading(task);
-      final error = task.error;
-      final progress = task.progress;
-      final folder = task.savedFolder ?? progress.folder;
-      final page = task.request.pageIndex;
-      final scope = page == null ? '全部' : '第 ${page + 1} 页';
-      final count = progress.total > 0
-          ? ' · ${progress.done}/${progress.total} 页'
-          : '';
-      final status = running
-          ? '正在下载'
-          : error == null
-          ? '原图已保存'
-          : '下载失败';
-      final theme = Theme.of(context);
-      return Material(
-        color: theme.colorScheme.surfaceContainer,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(24, 8, 16, 9),
-          child: Row(
-            children: [
-              Icon(
-                error == null
-                    ? Icons.download_rounded
-                    : Icons.error_outline_rounded,
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '$status · ${task.request.work.title} · $scope$count',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    if (error != null)
-                      Tooltip(
-                        message: error.toString(),
-                        child: Text(
-                          error.toString(),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(color: theme.colorScheme.error),
-                        ),
-                      ),
-                    if (folder != null)
-                      Tooltip(
-                        message: folder,
-                        child: Text(
-                          folder,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.bodySmall,
-                        ),
-                      ),
-                    if (running) ...[
-                      const SizedBox(height: 4),
-                      LinearProgressIndicator(
-                        value: progress.total == 0
-                            ? null
-                            : progress.done / progress.total,
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-              if (error != null)
-                TextButton(
-                  onPressed: _canDownload ? () => _retryDownload(task) : null,
-                  child: Text(_needsLogin(error) ? '登录后重试下载' : '重试下载'),
-                ),
-              if (folder != null &&
-                  !running &&
-                  (error == null || progress.done > 0))
-                TextButton(
-                  onPressed: () => _reveal(folder),
-                  child: const Text('打开文件夹'),
-                ),
-              if (!running)
-                IconButton(
-                  onPressed: () => _session.setDownload(null),
-                  tooltip: '关闭下载状态',
-                  icon: const Icon(Icons.close_rounded),
-                ),
-            ],
-          ),
-        ),
-      );
+      final task =
+          _queue.current ??
+          _queue.tasks
+              .where((t) => t.state == DownloadState.failed)
+              .firstOrNull ??
+          _queue.tasks.lastOrNull;
+      if (task == null || _session.hideStatus) return const SizedBox.shrink();
+      return _taskRow(task);
     },
   );
+
+  Widget _taskRow(DownloadTask task, {bool inQueue = false}) {
+    final running = task.state == DownloadState.running;
+    final error = task.error;
+    final progress = task.progress;
+    final folder = task.savedFolder ?? progress.folder;
+    final scope = task.scope;
+    final count = progress.total > 0
+        ? ' · ${progress.done}/${progress.total} 页'
+        : '';
+    final status = task.label;
+    final theme = Theme.of(context);
+    return Material(
+      color: theme.colorScheme.surfaceContainer,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(24, 8, 16, 9),
+        child: Row(
+          children: [
+            Icon(
+              error == null
+                  ? Icons.download_rounded
+                  : Icons.error_outline_rounded,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '$status · ${task.work.title} · $scope$count',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  if (error != null)
+                    Tooltip(
+                      message: error.toString(),
+                      child: Text(
+                        error.toString(),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(color: theme.colorScheme.error),
+                      ),
+                    ),
+                  if (folder != null)
+                    Tooltip(
+                      message: folder,
+                      child: Text(
+                        folder,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall,
+                      ),
+                    ),
+                  if (running) ...[
+                    const SizedBox(height: 4),
+                    LinearProgressIndicator(
+                      value: progress.total == 0
+                          ? null
+                          : progress.done / progress.total,
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            if (!inQueue)
+              TextButton(
+                onPressed: _showQueue,
+                child: Text('下载队列 · ${_queue.tasks.length}'),
+              ),
+            if (task.state == DownloadState.paused)
+              TextButton(
+                onPressed: _canDownload ? () => _retryDownload(task) : null,
+                child: const Text('继续'),
+              ),
+            if (error != null)
+              TextButton(
+                onPressed: _canDownload ? () => _retryDownload(task) : null,
+                child: Text(_needsLogin(error) ? '登录后重试下载' : '重试下载'),
+              ),
+            if (folder != null &&
+                !running &&
+                (error == null || progress.done > 0))
+              TextButton(
+                onPressed: () => _reveal(folder),
+                child: const Text('打开文件夹'),
+              ),
+            if (!running)
+              IconButton(
+                onPressed: inQueue
+                    ? () => _queue.remove(task)
+                    : () => _session.update(() => _session.hideStatus = true),
+                tooltip: inQueue ? '移除记录，保留文件' : '关闭下载状态',
+                icon: const Icon(Icons.close_rounded),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
 
   Future<void> _editDirectory() async {
     try {
@@ -931,7 +1086,8 @@ class _GalleryHomeState extends State<GalleryHome> {
     }
   }
 
-  void _select(GalleryEntry entry) {
+  void _select(GalleryEntry entry, {bool preview = false}) {
+    _peek = preview;
     setState(() {
       if (entry is LocalImage) {
         _localSelected = entry;
@@ -1058,19 +1214,9 @@ class _GalleryHomeState extends State<GalleryHome> {
         buildAction: (page, count) =>
             _entryAction(work, pageIndex: page, pageCount: count),
         bookmarkAction: work is PixivWork
-            ? (details) => BookmarkAction(
-                work: details,
-                source: widget.source,
-                onLogin: _openLogin,
-                onChanged: (before, after) => _session.update(
-                  () => _session.bookmarkChange = (
-                    work: details,
-                    before: before,
-                    after: after,
-                  ),
-                ),
-              )
+            ? (details) => _bookmarkControl(details)
             : null,
+        showInfo: !widget.layouts.enabled(GalleryOption.hideInfo),
         status: _downloadStatus(),
         onReauthenticate: work is PixivWork ? _openLogin : null,
         onDiscover: work is PixivWork ? _browseRelated : null,
@@ -1135,6 +1281,11 @@ class _GalleryHomeState extends State<GalleryHome> {
     return MenuAnchor(
       menuChildren: [
         MenuItemButton(
+          leadingIcon: const Icon(Icons.auto_awesome_rounded),
+          onPressed: () => _showPersonal(PixivFeedKind.recommendations),
+          child: const Text('为你推荐'),
+        ),
+        MenuItemButton(
           leadingIcon: const Icon(Icons.bookmark_outline_rounded),
           onPressed: () => _showPersonal(PixivFeedKind.bookmarks),
           child: const Text('我的收藏'),
@@ -1143,6 +1294,11 @@ class _GalleryHomeState extends State<GalleryHome> {
           leadingIcon: const Icon(Icons.people_outline_rounded),
           onPressed: () => _showPersonal(PixivFeedKind.following),
           child: const Text('我的关注'),
+        ),
+        MenuItemButton(
+          leadingIcon: const Icon(Icons.dynamic_feed_outlined),
+          onPressed: () => _showPersonal(PixivFeedKind.followUpdates),
+          child: const Text('关注动态'),
         ),
         const Divider(height: 1),
         MenuItemButton(
@@ -1166,7 +1322,7 @@ class _GalleryHomeState extends State<GalleryHome> {
     );
   }
 
-  Widget _rankingMenu() => MenuAnchor(
+  Widget _rankingMenu(Widget Function(VoidCallback) button) => MenuAnchor(
     style: const MenuStyle(
       shape: WidgetStatePropertyAll(
         RoundedRectangleBorder(
@@ -1186,32 +1342,121 @@ class _GalleryHomeState extends State<GalleryHome> {
         ),
       ],
     ],
-    builder: (context, controller, child) => OutlinedButton.icon(
-      onPressed: _loggingIn
-          ? null
-          : () => controller.isOpen ? controller.close() : controller.open(),
-      label: const Text('榜单'),
-      icon: const Icon(Icons.expand_more_rounded),
-      iconAlignment: IconAlignment.end,
+    builder: (context, controller, child) => button(
+      () => controller.isOpen ? controller.close() : controller.open(),
     ),
   );
 
-  Widget _personalNavigation() => SegmentedButton<PixivFeedKind>(
-    key: const ValueKey('pixiv-personal-navigation'),
-    segments: const [
-      ButtonSegment(value: PixivFeedKind.bookmarks, label: Text('我的收藏')),
-      ButtonSegment(value: PixivFeedKind.following, label: Text('我的关注')),
-    ],
-    selected: _isPersonal ? {_feed.kind} : const {},
-    emptySelectionAllowed: true,
-    showSelectedIcon: false,
-    style: const ButtonStyle(visualDensity: VisualDensity.compact),
-    onSelectionChanged: _loggingIn
-        ? null
-        : (value) {
-            if (value.isNotEmpty) _showPersonal(value.single);
-          },
-  );
+  Future<void> _saveStyle(Future<void> write) async {
+    try {
+      await write;
+    } on FileSystemException {
+      if (mounted) _notice('无法保存界面设置');
+    }
+  }
+
+  void _settings() {
+    showDialog<void>(
+      context: context,
+      builder: (context) => GallerySettings(
+        layouts: widget.layouts,
+        save: _saveStyle,
+        directory: () {
+          Navigator.pop(context);
+          _editDirectory();
+        },
+      ),
+    );
+  }
+
+  void _navigatePersonal(PixivFeedKind kind) {
+    _switchSource(GallerySource.pixiv);
+    if (kind == PixivFeedKind.history) {
+      _showHistory();
+    } else {
+      _showPersonal(kind);
+    }
+  }
+
+  Set<String> get _topics => <String>{
+    for (final visit in _session.history.entries.take(10))
+      ...visit.work.tags.take(2),
+    '初音ミク',
+    '风景',
+    'オリジナル',
+    '星空',
+    '猫',
+    '夏',
+    '花',
+    '夜景',
+    '水彩',
+    'ファンタジー',
+  };
+
+  Iterable<String> _suggestions(TextEditingValue input) {
+    final word = input.text.trim();
+    if (word.isEmpty || _isArtworkReference(word)) return const [];
+    final query = word.toLowerCase();
+    final matches = {..._searchHistory, ..._topics}
+        .where(
+          (tag) =>
+              tag.toLowerCase() != query && tag.toLowerCase().contains(query),
+        )
+        .take(5);
+    // Keep the typed query first so Enter still searches for exactly that text.
+    return matches.isEmpty ? const [] : [word, ...matches];
+  }
+
+  Future<void> _discover() async {
+    final word = await showDialog<String>(
+      context: context,
+      builder: (context) {
+        Widget tags(Iterable<String> words) => Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            for (final word in words)
+              ActionChip(
+                label: Text(word, maxLines: 1, overflow: TextOverflow.ellipsis),
+                onPressed: () => Navigator.pop(context, word),
+              ),
+          ],
+        );
+        return AlertDialog(
+          title: const Text('发现'),
+          scrollable: true,
+          content: SizedBox(
+            width: 460,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (_searchHistory.isNotEmpty) ...[
+                  const Text('最近搜索'),
+                  const SizedBox(height: 8),
+                  tags(_searchHistory),
+                  const SizedBox(height: 18),
+                ],
+                const Text('探索标签'),
+                const SizedBox(height: 8),
+                tags(_topics.take(18)),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('关闭'),
+            ),
+          ],
+        );
+      },
+    );
+    if (mounted && word != null) {
+      _switchSource(GallerySource.pixiv);
+      _searchKeyword(word);
+    }
+  }
 
   Future<void> _copyEntry(GalleryEntry work) async {
     final local = work is LocalImage;
@@ -1275,10 +1520,15 @@ class _GalleryHomeState extends State<GalleryHome> {
             if (!_isLocal && !_related)
               const SingleActivator(LogicalKeyboardKey.keyF, control: true):
                   _searchFocus.requestFocus,
-            if (_related)
-              const SingleActivator(LogicalKeyboardKey.escape): () =>
-                  Navigator.of(context).maybePop()
-            else
+            if (_peek || _preview || _related)
+              const SingleActivator(LogicalKeyboardKey.escape): () {
+                if (_peek || _preview) {
+                  _closePreview();
+                } else {
+                  Navigator.of(context).maybePop();
+                }
+              },
+            if (!_related)
               const SingleActivator(
                 LogicalKeyboardKey.keyO,
                 control: true,
@@ -1288,38 +1538,64 @@ class _GalleryHomeState extends State<GalleryHome> {
           },
           child: Focus(
             autofocus: true,
-            child: Column(
-              children: [
-                _toolbar(theme),
-                Container(
-                  height: 1,
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      colors: [
-                        palette.primary.withValues(alpha: 0.7),
-                        palette.outlineVariant,
-                        palette.surface,
-                      ],
-                    ),
-                  ),
-                ),
-                Expanded(
-                  child: LayoutBuilder(
-                    builder: (context, constraints) {
-                      final sidePanel = _preview && constraints.maxWidth >= 950;
-                      return Row(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
+            child: LayoutBuilder(
+              builder: (context, bounds) {
+                final narrow = bounds.maxWidth < 940;
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (!_related)
+                      GallerySidebar(
+                        compact:
+                            narrow ||
+                            widget.layouts.enabled(GalleryOption.collapsed),
+                        onCollapse: narrow
+                            ? null
+                            : () => _saveStyle(
+                                widget.layouts.change(GalleryOption.collapsed),
+                              ),
+                        kind: _feed.kind,
+                        local: _isLocal,
+                        busy: _loggingIn,
+                        onSource: _switchSource,
+                        onFeed: _navigatePersonal,
+                        onDiscover: _discover,
+                        rankingMenu: _rankingMenu,
+                        onQueue: _showQueue,
+                        onSettings: _settings,
+                      ),
+                    Expanded(
+                      child: Column(
                         children: [
-                          Expanded(child: _gallery(theme)),
-                          if (sidePanel)
-                            SizedBox(width: 288, child: _previewPane(theme)),
+                          _toolbar(theme),
+                          Divider(height: 1, color: palette.outlineVariant),
+                          Expanded(
+                            child: LayoutBuilder(
+                              builder: (context, constraints) {
+                                final pin =
+                                    _preview && constraints.maxWidth >= 860;
+                                return Row(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    Expanded(child: _gallery(theme, pin)),
+                                    if (pin)
+                                      SizedBox(
+                                        width: 300,
+                                        child: _previewPane(theme),
+                                      ),
+                                  ],
+                                );
+                              },
+                            ),
+                          ),
+                          _downloadStatus(),
                         ],
-                      );
-                    },
-                  ),
-                ),
-                _downloadStatus(),
-              ],
+                      ),
+                    ),
+                  ],
+                );
+              },
             ),
           ),
         ),
@@ -1327,112 +1603,153 @@ class _GalleryHomeState extends State<GalleryHome> {
     );
   }
 
-  Widget _toolbar(ThemeData theme) {
-    final palette = theme.colorScheme;
-    return Material(
-      color: palette.surfaceContainer,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(18, 12, 18, 12),
-        child: Row(
-          children: [
-            Image.asset('assets/pixure.png', width: 34, height: 34),
-            const SizedBox(width: 10),
-            Text(
-              'Pixure',
-              style: theme.textTheme.titleLarge?.copyWith(
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-            if (!_related) ...[
-              const SizedBox(width: 16),
-              SegmentedButton<GallerySource>(
-                segments: const [
-                  ButtonSegment(
-                    value: GallerySource.pixiv,
-                    label: Text('Pixiv'),
-                  ),
-                  ButtonSegment(
-                    value: GallerySource.local,
-                    label: Text('本地图库'),
-                  ),
-                ],
-                selected: {_source},
-                showSelectedIcon: false,
-                onSelectionChanged: (value) => _switchSource(value.single),
-              ),
-              const SizedBox(width: 16),
-              Expanded(
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: _isLocal
-                      ? null
-                      : ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 340),
-                          child: TextField(
-                            controller: _search,
-                            focusNode: _searchFocus,
-                            enabled: !_loggingIn,
-                            onSubmitted: _submitSearch,
-                            decoration: InputDecoration(
-                              hintText: '搜索 Pixiv，或输入作品链接 / ID',
-                              prefixIcon: const Icon(Icons.search_rounded),
-                              suffixIcon: _artworkLookup == null
-                                  ? null
-                                  : const Center(
-                                      widthFactor: 1,
-                                      child: SizedBox.square(
-                                        dimension: 16,
-                                        child: CircularProgressIndicator(
-                                          strokeWidth: 2,
-                                        ),
-                                      ),
-                                    ),
+  Widget _paneBody(ThemeData theme, bool pinned) {
+    final floating = !pinned && (_preview || _peek);
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        _galleryViews(),
+        if (floating && (_selection != null || _preview))
+          Positioned(
+            right: 0,
+            top: 0,
+            bottom: 0,
+            width: 300,
+            child: Material(elevation: 12, child: _previewPane(theme)),
+          ),
+      ],
+    );
+  }
+
+  void _closePreview() => setState(() {
+    _peek = false;
+    _preview = false;
+  });
+
+  Widget _searchTools() {
+    var accepted = false;
+    void search(String text) {
+      accepted = true;
+      _searchFocus.unfocus();
+      _submitSearch(text);
+    }
+
+    final active =
+        (_searchFilters.type == PixivSearchType.illustrations ? 0 : 1) +
+        (_searchFilters.start != null || _searchFilters.end != null ? 1 : 0) +
+        (_searchFilters.exactTag ? 1 : 0);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Flexible(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 470),
+            child: Autocomplete<String>(
+              textEditingController: _search,
+              focusNode: _searchFocus,
+              optionsBuilder: _suggestions,
+              onSelected: search,
+              fieldViewBuilder: (context, controller, focus, select) =>
+                  TextField(
+                    controller: controller,
+                    focusNode: focus,
+                    enabled: !_loggingIn,
+                    onEditingComplete: () {},
+                    onSubmitted: (text) {
+                      // Autocomplete only accepts a selection while its list is open.
+                      accepted = false;
+                      select();
+                      if (!accepted) search(text);
+                    },
+                    decoration: InputDecoration(
+                      hintText: '搜索 Pixiv，或输入作品链接 / ID',
+                      prefixIcon: const Icon(Icons.search_rounded),
+                      suffixIcon: _artworkLookup == null
+                          ? null
+                          : const Center(
+                              widthFactor: 1,
+                              child: SizedBox.square(
+                                dimension: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              ),
                             ),
-                          ),
-                        ),
-                ),
-              ),
-            ] else
-              const Spacer(),
-            const SizedBox(width: 12),
-            if (!_isPersonal || _feed.kind != PixivFeedKind.following)
-              IconButton(
-                onPressed: _toggleLayout,
-                tooltip: _masonry ? '切换网格' : '切换瀑布流',
-                icon: Icon(
-                  _masonry ? Icons.dashboard_outlined : Icons.grid_view_rounded,
-                ),
-              ),
-            IconButton(
-              onPressed: () => setState(() => _preview = !_preview),
-              isSelected: _preview,
-              tooltip: _preview ? '隐藏预览' : '显示预览',
-              icon: const Icon(Icons.view_sidebar_outlined),
-              selectedIcon: const Icon(Icons.view_sidebar_rounded),
+                    ),
+                  ),
             ),
-            if (!_isLocal) ...[
-              if (!_related)
-                IconButton(
-                  onPressed: _loggingIn ? null : _showHistory,
-                  isSelected: _isHistory,
-                  tooltip: '最近浏览',
-                  icon: const Icon(Icons.history_rounded),
-                ),
-              IconButton(
-                onPressed: _loggingIn ? null : _editDirectory,
-                tooltip: '原图保存位置',
-                icon: const Icon(Icons.settings_outlined),
-              ),
-              const SizedBox(width: 9),
-              _accountButton(),
-            ],
-          ],
+          ),
         ),
+        const SizedBox(width: 8),
+        Tooltip(
+          message: '搜索筛选',
+          child: OutlinedButton.icon(
+            onPressed: _loggingIn ? null : _editSearchFilters,
+            icon: const Icon(Icons.tune_rounded),
+            label: Text(active == 0 ? '筛选' : '筛选 · $active'),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _toolbar(ThemeData theme) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 12, 20, 12),
+      child: Row(
+        children: [
+          if (_related) ...[
+            Image.asset('assets/pixure.png', width: 32, height: 32),
+            const SizedBox(width: 10),
+            Text('Pixure', style: theme.textTheme.titleLarge),
+            const Spacer(),
+          ] else if (_isLocal)
+            Expanded(
+              child: Text(
+                _localRoot ?? '本地图库',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodyMedium,
+              ),
+            )
+          else
+            Expanded(
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: _searchTools(),
+              ),
+            ),
+          if (_related)
+            IconButton(
+              onPressed: _showQueue,
+              tooltip: '下载队列',
+              icon: const Icon(Icons.downloading_rounded),
+            ),
+          IconButton(
+            onPressed: () => setState(() {
+              _preview = !_preview;
+              _peek = false;
+            }),
+            isSelected: _preview,
+            tooltip: _preview ? '隐藏预览' : '固定预览栏',
+            icon: const Icon(Icons.view_sidebar_outlined),
+            selectedIcon: const Icon(Icons.view_sidebar_rounded),
+          ),
+          if (!_isLocal) ...[
+            IconButton(
+              onPressed: _loggingIn ? null : _editDirectory,
+              tooltip: '原图保存位置',
+              icon: const Icon(Icons.drive_folder_upload_outlined),
+            ),
+            const SizedBox(width: 10),
+            _accountButton(),
+          ],
+        ],
       ),
     );
   }
 
-  Widget _gallery(ThemeData theme) {
+  Widget _gallery(ThemeData theme, bool pinned) {
     final localRoot = _localRoot;
     final localTitle = localRoot
         ?.split(RegExp(r'[/\\]'))
@@ -1455,6 +1772,22 @@ class _GalleryHomeState extends State<GalleryHome> {
                   icon: const Icon(Icons.arrow_back_rounded),
                 ),
                 const SizedBox(width: 8),
+              ],
+              if (!_related) ...[
+                Icon(
+                  _isLocal
+                      ? Icons.folder_open_rounded
+                      : _isHistory
+                      ? Icons.history_rounded
+                      : _feed.kind.rankingLabel != null
+                      ? Icons.emoji_events_outlined
+                      : _feed.kind == PixivFeedKind.search
+                      ? Icons.search_rounded
+                      : Icons.auto_awesome_rounded,
+                  color: theme.colorScheme.primary,
+                  size: 22,
+                ),
+                const SizedBox(width: 10),
               ],
               Expanded(
                 child: Tooltip(
@@ -1492,13 +1825,17 @@ class _GalleryHomeState extends State<GalleryHome> {
                         : '返回${_ranking.kind.rankingLabel}',
                   ),
                 ),
-              if (!_isLocal && !_related) ...[
-                const SizedBox(width: 8),
-                _rankingMenu(),
-                const SizedBox(width: 8),
-                _personalNavigation(),
-              ],
-              if (_isPersonal) ...[
+              if (!_isPersonal || _feed.kind != PixivFeedKind.following)
+                IconButton(
+                  onPressed: _toggleLayout,
+                  tooltip: _masonry ? '切换网格' : '切换瀑布流',
+                  icon: Icon(
+                    _masonry
+                        ? Icons.grid_view_rounded
+                        : Icons.dashboard_outlined,
+                  ),
+                ),
+              if (_isPersonal && _feed.kind.hasPersonalVisibility) ...[
                 const SizedBox(width: 8),
                 SegmentedButton<PixivVisibility>(
                   segments: [
@@ -1556,7 +1893,18 @@ class _GalleryHomeState extends State<GalleryHome> {
             ],
           ),
         ),
-        Expanded(child: _galleryViews()),
+        if (!_isLocal && _feed.kind == PixivFeedKind.author && !_loggingIn)
+          ArtistHeader(
+            key: ValueKey((_profileRevision, _session.loginCheckId)),
+            id: _feed.query,
+            source: widget.source,
+            onLogin: _openLogin,
+            avatar: _artistAvatar,
+            onChanged: _publishFollowChange,
+            onOwnerRead: _checkProfileOwner,
+            change: _session.followChange,
+          ),
+        Expanded(child: _paneBody(theme, pinned)),
         if (!_isLocal && _loggingIn)
           const Padding(
             padding: EdgeInsets.fromLTRB(24, 8, 24, 10),
@@ -1627,7 +1975,21 @@ class _GalleryHomeState extends State<GalleryHome> {
       controller: controller,
       child: LayoutBuilder(
         builder: (context, constraints) {
-          final columns = (constraints.maxWidth / 218).floor().clamp(2, 8);
+          final compact = widget.layouts.enabled(GalleryOption.compact);
+          final columns = (constraints.maxWidth / (compact ? 170 : 222))
+              .floor()
+              .clamp(2, 9);
+          final spacing = compact ? 8.0 : 13.0;
+          final picks =
+              feed?.kind == PixivFeedKind.recommendations &&
+                  !widget.layouts.enabled(GalleryOption.hideFeature)
+              ? entries
+                    .whereType<PixivWork>()
+                    .where((work) => work.aspect >= 1.1)
+                    .take(5)
+                    .toList()
+              : const <PixivWork>[];
+
           Widget card(BuildContext context, int index) => _card(
             context,
             entries[index],
@@ -1641,6 +2003,18 @@ class _GalleryHomeState extends State<GalleryHome> {
             key: feed == null ? PageStorageKey(_localRoot) : null,
             controller: controller,
             slivers: [
+              if (picks.isNotEmpty)
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(24, 0, 24, 16),
+                    child: FeaturedArt(
+                      key: ValueKey(picks.first.id),
+                      works: picks,
+                      picture: (work) => _picture(work, 1200),
+                      open: _open,
+                    ),
+                  ),
+                ),
               SliverPadding(
                 padding: const EdgeInsets.fromLTRB(24, 2, 24, 18),
                 sliver: feed?.kind == PixivFeedKind.following
@@ -1652,21 +2026,28 @@ class _GalleryHomeState extends State<GalleryHome> {
                     : masonry
                     ? SliverMasonryGrid.count(
                         crossAxisCount: columns,
-                        mainAxisSpacing: 14,
-                        crossAxisSpacing: 14,
+                        mainAxisSpacing: spacing,
+                        crossAxisSpacing: spacing,
                         childCount: entries.length,
                         itemBuilder: card,
                       )
                     : SliverGrid.builder(
                         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                           crossAxisCount: columns,
-                          mainAxisSpacing: 14,
-                          crossAxisSpacing: 14,
+                          mainAxisSpacing: spacing,
+                          crossAxisSpacing: spacing,
                         ),
                         itemCount: entries.length,
                         itemBuilder: card,
                       ),
               ),
+              if (feed?.kind == PixivFeedKind.similar && !feed!.more)
+                const SliverToBoxAdapter(
+                  child: Padding(
+                    padding: EdgeInsets.only(bottom: 22),
+                    child: Center(child: Text('已看完相似作品')),
+                  ),
+                ),
               if (feed != null && feed.more)
                 SliverToBoxAdapter(
                   child: Padding(
@@ -1734,6 +2115,12 @@ class _GalleryHomeState extends State<GalleryHome> {
         ? '暂无${feed.visibility.label}收藏'
         : feed.kind == PixivFeedKind.following
         ? '暂无${feed.visibility.label}关注'
+        : feed.kind == PixivFeedKind.recommendations
+        ? '暂时没有推荐作品，请稍后刷新'
+        : feed.kind == PixivFeedKind.followUpdates
+        ? '暂无关注动态'
+        : feed.kind == PixivFeedKind.similar
+        ? '暂无可浏览的相似作品'
         : feed.kind == PixivFeedKind.history
         ? '打开 Pixiv 作品后会显示在这里'
         : '没有找到作品';
@@ -1766,6 +2153,24 @@ class _GalleryHomeState extends State<GalleryHome> {
         ],
       ),
     );
+  }
+
+  void _checkProfileOwner(String? owner) {
+    if (_session.personalOwner == null || owner == _session.personalOwner) {
+      return;
+    }
+    _session.update(() {
+      _session.personalVerified = false;
+      _session.loginStatus = owner == null
+          ? PixivLoginStatus.signedOut
+          : PixivLoginStatus.signedIn;
+      _session.loginCheckId++;
+      _session.personalOwner = null;
+    });
+  }
+
+  void _publishFollowChange(ArtistProfile profile) {
+    _session.update(() => _session.followChange = profile);
   }
 
   Widget _artistRow(PixivArtist artist) => Card(
@@ -1812,86 +2217,86 @@ class _GalleryHomeState extends State<GalleryHome> {
     required bool selected,
     int? lastPage,
   }) {
-    final palette = Theme.of(context).colorScheme;
-    final shape = RoundedRectangleBorder(
-      borderRadius: BorderRadius.circular(14),
-      side: selected
-          ? BorderSide(width: 2, color: palette.primary)
-          : BorderSide.none,
-    );
-    return AspectRatio(
+    return GalleryTile(
       key: ValueKey(work.id),
-      aspectRatio: masonry ? work.aspect.clamp(0.55, 2.4) : 1,
-      child: Material(
-        shape: shape,
-        clipBehavior: Clip.antiAlias,
-        child: Stack(
-          fit: StackFit.expand,
+      work: work,
+      picture: _picture(work, 480),
+      masonry: masonry,
+      selected: selected,
+      lastPage: lastPage,
+      titles: !widget.layouts.enabled(GalleryOption.hideTitles),
+      saved: _session.knownBookmarks[work.id] ?? false,
+      onTap: () => _select(work, preview: true),
+      onOpen: () => _open(work),
+      onMenu: (position) => _workMenu(work, position),
+      onBookmark: work is PixivWork ? () => _bookmarkPopup(work) : null,
+      onDownload: work is PixivWork && _canDownload
+          ? () => _download(work)
+          : null,
+    );
+  }
+
+  Widget _bookmarkControl(PixivWork work, {VoidCallback? afterChange}) =>
+      BookmarkAction(
+        work: work,
+        source: widget.source,
+        onLogin: _openLogin,
+        onRead: (value) {
+          if (!_session.knownBookmarks.containsKey(work.id) ||
+              _session.knownBookmarks[work.id] != (value.id != null)) {
+            _session.update(
+              () => _session.knownBookmarks[work.id] = value.id != null,
+            );
+          }
+        },
+        onChanged: (before, after) {
+          _session.update(
+            () => _session.bookmarkChange = (
+              work: work,
+              before: before,
+              after: after,
+            ),
+          );
+          afterChange?.call();
+        },
+      );
+
+  void _bookmarkPopup(PixivWork work) {
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(work.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+        content: Row(
+          mainAxisSize: MainAxisSize.min,
           children: [
-            GalleryImage(
-              picture: _picture(work, 480),
-              fit: BoxFit.cover,
-              decodeWidth: 500,
-            ),
-            if (work.pageCount > 1)
-              Align(
-                alignment: Alignment.topRight,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 4,
-                  ),
-                  margin: const EdgeInsets.all(9),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.63),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Text(
-                    lastPage == null
-                        ? '${work.pageCount} 页'
-                        : '续看 ${lastPage + 1} / ${work.pageCount}',
-                    style: const TextStyle(fontSize: 11, color: Colors.white),
-                  ),
-                ),
-              ),
-            Align(
-              alignment: Alignment.bottomCenter,
-              child: Container(
-                width: double.infinity,
-                padding: const EdgeInsets.fromLTRB(12, 18, 12, 9),
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [
-                      Colors.transparent,
-                      Colors.black.withValues(alpha: 0.68),
-                    ],
-                  ),
-                ),
-                child: Text(
-                  work.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.w600,
-                  ),
+            SizedBox(
+              width: 78,
+              height: 86,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: GalleryImage(
+                  picture: _picture(work, 480),
+                  fit: BoxFit.cover,
                 ),
               ),
             ),
-            Material(
-              color: Colors.transparent,
-              child: InkWell(
-                key: ValueKey('work-hit-${work.id}'),
-                onTap: () => _select(work),
-                onDoubleTap: () => _open(work),
-                onSecondaryTapDown: (event) =>
-                    _workMenu(work, event.globalPosition),
+            const SizedBox(width: 14),
+            Flexible(
+              child: _bookmarkControl(
+                work,
+                afterChange: () {
+                  if (dialogContext.mounted) Navigator.pop(dialogContext);
+                },
               ),
             ),
           ],
         ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('关闭'),
+          ),
+        ],
       ),
     );
   }
@@ -1906,97 +2311,117 @@ class _GalleryHomeState extends State<GalleryHome> {
           left: BorderSide(color: theme.colorScheme.outlineVariant),
         ),
       ),
-      child: work == null
-          ? Center(
-              child: Text(
-                following
-                    ? '点击作者查看作品'
-                    : _isLocal
-                    ? '选择图片后预览'
-                    : '选择作品后预览',
-              ),
-            )
-          : work is PixivArtist
-          ? Center(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    _artistAvatar(work, 34),
-                    const SizedBox(height: 12),
-                    Text(
-                      work.title,
-                      textAlign: TextAlign.center,
-                      style: theme.textTheme.titleMedium,
-                    ),
-                    const SizedBox(height: 14),
-                    OutlinedButton(
-                      onPressed: () => _openArtist(work),
-                      child: const Text('查看作者作品'),
-                    ),
-                  ],
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 2, 6, 0),
+            child: Row(
+              children: [
+                Text('预览', style: theme.textTheme.titleMedium),
+                const Spacer(),
+                IconButton(
+                  onPressed: _closePreview,
+                  tooltip: '关闭预览',
+                  icon: const Icon(Icons.close_rounded, size: 18),
                 ),
-              ),
-            )
-          : Padding(
-              padding: const EdgeInsets.fromLTRB(16, 21, 16, 16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Expanded(
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(12),
-                      child: GestureDetector(
-                        onDoubleTap: () => _open(work),
-                        child: GalleryImage(
-                          picture: _picture(work, 1200),
-                          fit: BoxFit.contain,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 13),
-                  Text(
-                    work.title,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.titleMedium,
-                  ),
-                  if (work is LocalImage)
-                    Tooltip(
-                      message: work.path,
-                      child: Text(
-                        work.path,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    )
-                  else if (work.subtitle.isNotEmpty)
-                    Text(
-                      work.subtitle,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  const SizedBox(height: 9),
-                  Text(
-                    [
-                      if (work is PixivWork) '${work.pageCount} 页',
-                      if (work.width > 0 && work.height > 0)
-                        '${work.width} × ${work.height}',
-                    ].join(' · '),
-                  ),
-                  const SizedBox(height: 14),
-                  OutlinedButton.icon(
-                    onPressed: () => _open(work),
-                    icon: const Icon(Icons.open_in_full_rounded),
-                    label: const Text('打开大图'),
-                  ),
-                  const SizedBox(height: 7),
-                  _entryAction(work),
-                ],
-              ),
+              ],
             ),
+          ),
+          Expanded(
+            child: work == null
+                ? Center(
+                    child: Text(
+                      following
+                          ? '点击作者查看作品'
+                          : _isLocal
+                          ? '选择图片后预览'
+                          : '选择作品后预览',
+                    ),
+                  )
+                : work is PixivArtist
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          _artistAvatar(work, 34),
+                          const SizedBox(height: 12),
+                          Text(
+                            work.title,
+                            textAlign: TextAlign.center,
+                            style: theme.textTheme.titleMedium,
+                          ),
+                          const SizedBox(height: 14),
+                          OutlinedButton(
+                            onPressed: () => _openArtist(work),
+                            child: const Text('查看作者作品'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                : Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 6, 16, 16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Expanded(
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(12),
+                            child: GestureDetector(
+                              onDoubleTap: () => _open(work),
+                              child: GalleryImage(
+                                picture: _picture(work, 1200),
+                                fit: BoxFit.contain,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 13),
+                        Text(
+                          work.title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.titleMedium,
+                        ),
+                        if (work is LocalImage)
+                          Tooltip(
+                            message: work.path,
+                            child: Text(
+                              work.path,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          )
+                        else if (work.subtitle.isNotEmpty)
+                          Text(
+                            work.subtitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        const SizedBox(height: 9),
+                        Text(
+                          [
+                            if (work is PixivWork) '${work.pageCount} 页',
+                            if (work.width > 0 && work.height > 0)
+                              '${work.width} × ${work.height}',
+                          ].join(' · '),
+                        ),
+                        const SizedBox(height: 14),
+                        OutlinedButton.icon(
+                          onPressed: () => _open(work),
+                          icon: const Icon(Icons.open_in_full_rounded),
+                          label: const Text('打开大图'),
+                        ),
+                        const SizedBox(height: 7),
+                        _entryAction(work),
+                      ],
+                    ),
+                  ),
+          ),
+        ],
+      ),
     );
   }
 }

@@ -21,7 +21,7 @@ from image_organizer.config import default_home
 from image_organizer.core.library import scan_folder
 from image_organizer.core.pixiv import PixivLoginRequired, _ID, artwork_id
 from image_organizer.core.pixiv_gallery import (
-    RANKING_MODES, PixivGallery, PixivItem, PixivRankingRestricted, _image_url,
+    RANKING_MODES, PixivGallery, PixivItem, PixivRankingRestricted, PixivSearchFilters, _image_url,
 )
 
 
@@ -39,6 +39,7 @@ def serialize(item: PixivItem) -> dict:
         "width": item.width or 0,
         "height": item.height or 0,
         "pageCount": item.page_count,
+        "bookmarked": item.bookmarked,
         "cover": {"url": item.image_url, "fallback": item.fallback_url},
         "thumbnail": item.thumbnail_url,
     }
@@ -100,6 +101,20 @@ class Bridge:
             return self.gallery.login_status()
         if operation == "login":
             return self.gallery.monitored_login(self.closed)
+        if operation in ("profile", "setFollow"):
+            author = request.get("author")
+            if not isinstance(author, str) or not re.fullmatch(_ID, author):
+                raise ValueError("无效的 Pixiv 作者 ID。")
+            if operation == "profile":
+                return self.gallery.profile_info(author)
+            owner = request.get("owner")
+            if (not isinstance(owner, str) or not re.fullmatch(_ID, owner)
+                    or "visibility" not in request or request["visibility"] not in ("public", "private", None)):
+                raise ValueError("无效的关注操作。")
+            return self.gallery.set_follow(author, owner, request["visibility"])
+        if operation == "similar":
+            items, remaining = self.gallery.similar(request.get("work"), request.get("remaining"))
+            return {"items": [serialize(item) for item in items], "remaining": remaining}
         if operation == "works":
             query = request.get("query", "")
             page = request.get("page", 1)
@@ -113,21 +128,22 @@ class Bridge:
                 raise ValueError("无效的 Pixiv 作者 ID。")
             if kind in ("search", "tag") and not query:
                 raise ValueError("请输入关键词或标签。")
-            items, more = self.gallery.works(query, page, kind)
+            filters = PixivSearchFilters.from_wire(request.get("filters")) if kind == "search" else None
+            items, more = self.gallery.works(query, page, kind, filters=filters)
             return {"items": [serialize(item) for item in items], "more": more}
         if operation == "personal":
             kind, visibility = request.get("kind"), request.get("visibility")
             page, expected_owner = request.get("page", 1), request.get("expectedOwner")
-            if (kind not in ("bookmarks", "following") or visibility not in ("public", "private")
+            if (kind not in ("bookmarks", "following", "followUpdates", "recommendations") or visibility not in ("public", "private")
                     or type(page) is not int or page < 1
                     or (expected_owner is not None and (
                         not isinstance(expected_owner, str) or not re.fullmatch(_ID, expected_owner)))):
                 raise ValueError("无效的 Pixiv 账号列表请求。")
             owner, actual_page, items, more = self.gallery.personal(kind, visibility, page, expected_owner)
-            if kind == "bookmarks":
-                rows = [serialize(item) for item in items]
-            else:
+            if kind == "following":
                 rows = [{"id": item.id, "name": item.name, "avatar": item.avatar} for item in items]
+            else:
+                rows = [serialize(item) for item in items]
             return {"owner": owner, "page": actual_page, "items": rows, "more": more}
         if operation in ("bookmark", "setBookmark"):
             work = request.get("work")

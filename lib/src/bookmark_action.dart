@@ -10,9 +10,11 @@ class BookmarkAction extends StatefulWidget {
     required this.source,
     required this.onLogin,
     required this.onChanged,
+    this.onRead,
     super.key,
   });
 
+  final ValueChanged<PixivBookmark>? onRead;
   final PixivWork work;
   final PixivSource source;
   final Future<bool> Function() onLogin;
@@ -54,6 +56,7 @@ class _BookmarkActionState extends State<BookmarkAction> {
   void _accept(PixivBookmark saved) {
     final previous = _bookmark;
     _bookmark = saved;
+    widget.onRead?.call(saved);
     _error = null;
     if (previous != null && previous != saved) {
       widget.onChanged(previous, saved);

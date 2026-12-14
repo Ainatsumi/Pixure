@@ -12,6 +12,7 @@ class PixivWork extends GalleryEntry {
     required this.height,
     required this.pageCount,
     required this.cover,
+    this.bookmarked,
     this.authorId = '',
     this.tags = const [],
     this.thumbnailUrl = '',
@@ -23,6 +24,7 @@ class PixivWork extends GalleryEntry {
       id: json['id'] as String,
       title: json['title'] as String,
       author: json['author'] as String,
+      bookmarked: json['bookmarked'] as bool?,
       authorId: json['authorId'] as String? ?? '',
       tags: (json['tags'] as List?)?.cast<String>() ?? const [],
       thumbnailUrl: json['thumbnail'] as String? ?? '',
@@ -41,6 +43,7 @@ class PixivWork extends GalleryEntry {
   @override
   final String title;
   final String author;
+  final bool? bookmarked;
   final String authorId;
   final List<String> tags;
   @override
@@ -97,6 +100,14 @@ class PixivArtist extends GalleryEntry {
   int get height => 1;
 }
 
+typedef ArtistProfile = ({
+  PixivArtist artist,
+  String bio,
+  String? owner,
+  bool followed,
+});
+
+typedef SimilarBatch = ({List<PixivWork> works, List<String> remaining});
 typedef PixivBatch = ({List<PixivWork> works, bool more});
 typedef PixivPersonalBatch = ({
   String owner,
@@ -113,6 +124,28 @@ typedef PixivBookmark = ({
 typedef PixivDiscovery = ({PixivFeedKind kind, String query, String title});
 typedef PixivDownloadProgress = ({int done, int total, String? folder});
 typedef DownloadProgress = void Function(PixivDownloadProgress progress);
+typedef PixivSearchFilters = ({
+  PixivSearchType type,
+  DateTime? start,
+  DateTime? end,
+  bool exactTag,
+});
+
+enum PixivSearchType {
+  illustrations('插画'),
+  manga('漫画'),
+  all('插画和漫画');
+
+  const PixivSearchType(this.label);
+  final String label;
+}
+
+const PixivSearchFilters defaultPixivSearchFilters = (
+  type: PixivSearchType.illustrations,
+  start: null,
+  end: null,
+  exactTag: false,
+);
 
 enum PixivFeedKind {
   daily('日榜'),
@@ -128,9 +161,12 @@ enum PixivFeedKind {
   femaleR18('R-18 女性向', 'female_r18'),
   search,
   author,
+  similar,
   tag,
   bookmarks,
   following,
+  followUpdates,
+  recommendations,
   history;
 
   const PixivFeedKind([this.rankingLabel, this._restrictedMode]);
@@ -139,7 +175,9 @@ enum PixivFeedKind {
   final String? _restrictedMode;
   String get wireName => _restrictedMode ?? name;
   bool get isAgeRestricted => _restrictedMode != null;
-  bool get isPersonal => this == bookmarks || this == following;
+  bool get hasPersonalVisibility => this == bookmarks || this == following;
+  bool get isPersonal =>
+      hasPersonalVisibility || this == followUpdates || this == recommendations;
   bool get needsAccount => isPersonal || isAgeRestricted;
 }
 
@@ -167,10 +205,17 @@ abstract interface class PixivSource {
   Future<String> downloadRoot();
   Future<PixivLoginStatus> loginStatus();
   Future<PixivLoginStatus> login();
+  Future<ArtistProfile> profile(String author);
+  Future<ArtistProfile> setFollow(
+    ArtistProfile profile,
+    PixivVisibility? visibility,
+  );
+  Future<SimilarBatch> similar(String work, List<String>? remaining);
   Future<PixivBatch> works(
     String query,
     int page, {
     required PixivFeedKind kind,
+    PixivSearchFilters filters = defaultPixivSearchFilters,
   });
   Future<PixivPersonalBatch> personal(
     PixivFeedKind kind,
