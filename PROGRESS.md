@@ -172,4 +172,4 @@
 
 Pixiv 的已完成功能和验收标准见[功能目标](PIXIV_GOALS.md)。本地整理功能见[旧版移植待办](TODO.md)。
 
-第六至十一批和星轨画廊 Beta 7 目前保留在本地。提交和发布随用户后续安排。
+第六至十一批和星轨画廊已合入主分支，版本为 [v0.1.0-beta.7](https://github.com/Ainatsumi/Pixure/releases/tag/v0.1.0-beta.7)。
