@@ -16,6 +16,7 @@ class PixivWork extends GalleryEntry {
     this.authorId = '',
     this.tags = const [],
     this.thumbnailUrl = '',
+    this.originalUrl = '',
   });
 
   factory PixivWork.fromJson(Json json) {
@@ -28,6 +29,7 @@ class PixivWork extends GalleryEntry {
       authorId: json['authorId'] as String? ?? '',
       tags: (json['tags'] as List?)?.cast<String>() ?? const [],
       thumbnailUrl: json['thumbnail'] as String? ?? '',
+      originalUrl: json['original'] as String? ?? '',
       width: json['width'] as int,
       height: json['height'] as int,
       pageCount: json['pageCount'] as int,
@@ -56,6 +58,7 @@ class PixivWork extends GalleryEntry {
   final int pageCount;
   final PixivImageRef cover;
   final String thumbnailUrl;
+  final String originalUrl;
 
   Json toHistoryJson() => {
     'id': id,

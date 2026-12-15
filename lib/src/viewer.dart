@@ -4,11 +4,14 @@ import 'package:material_ui/material_ui.dart';
 
 import 'gallery_entry.dart';
 import 'gallery_image.dart';
+import 'manga_reader.dart';
 import 'pixiv_source.dart';
 
 typedef ArtworkViewContent = ({
   PixivWork? details,
   List<GalleryPicture> pictures,
+  List<GalleryPicture?> originals,
+  List<double> aspects,
   List<GalleryPicture> thumbnails,
 });
 
@@ -44,7 +47,11 @@ class ArtworkViewer extends StatefulWidget {
 
 class _ArtworkViewerState extends State<ArtworkViewer> {
   static const _thumbnailExtent = 68.0;
-  PageController? _controller;
+  final _reader = GlobalKey<MangaReaderState>();
+  final _zoom = TransformationController();
+  bool _continuous = false;
+  bool _original = false;
+  ArtworkViewContent? _content;
   late final ScrollController _thumbnails;
   late Future<ArtworkViewContent> _pages;
   var _page = 0;
@@ -61,7 +68,7 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
     final content = await widget.loadPages();
     if (mounted && content.pictures.isNotEmpty) {
       _page = widget.initialPage.clamp(0, content.pictures.length - 1);
-      _controller = PageController(initialPage: _page);
+      _content = content;
       _thumbnails = ScrollController(
         initialScrollOffset: _page * _thumbnailExtent,
       );
@@ -74,26 +81,58 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
 
   @override
   void dispose() {
-    if (_controller case final controller?) {
-      controller.dispose();
-      _thumbnails.dispose();
-    }
+    _zoom.dispose();
+    if (_content != null) _thumbnails.dispose();
     super.dispose();
   }
 
+  void _resetZoom() => _zoom.value = Matrix4.identity();
+
   void _step(int delta, int count) {
     final next = _page + delta;
-    final controller = _controller;
-    if (controller != null &&
-        controller.hasClients &&
-        next >= 0 &&
-        next < count) {
-      controller.jumpToPage(next);
+    if (next >= 0 && next < count) _jump(next);
+  }
+
+  void _jump(int next) {
+    if (_continuous) {
+      _reader.currentState?.jump(next);
+    } else if (next != _page) {
+      _resetZoom();
+      _pageChanged(next, _content?.details);
     }
   }
 
+  void _toggleReading() {
+    _resetZoom();
+    setState(() {
+      _continuous = !_continuous;
+      _original = false;
+    });
+  }
+
+  Widget _singlePage(ArtworkViewContent content) {
+    final picture = _original ? content.originals[_page] : null;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(28, 6, 28, 6),
+      child: InteractiveViewer(
+        key: ValueKey(_page),
+        transformationController: _zoom,
+        minScale: 1,
+        maxScale: 10,
+        child: GalleryImage(
+          picture: picture ?? content.pictures[_page],
+          fit: BoxFit.contain,
+          showErrors: true,
+        ),
+      ),
+    );
+  }
+
   void _pageChanged(int page, PixivWork? work) {
-    setState(() => _page = page);
+    setState(() {
+      _page = page;
+      if (_content?.originals[page] == null) _original = false;
+    });
     if (work != null) widget.onViewed?.call(work, page);
     if (!_thumbnails.hasClients) return;
     final position = _thumbnails.position;
@@ -150,7 +189,7 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
                           ),
                           clipBehavior: Clip.antiAlias,
                           child: InkWell(
-                            onTap: () => _controller!.jumpToPage(index),
+                            onTap: () => _jump(index),
                             child: Stack(
                               fit: StackFit.expand,
                               children: [
@@ -250,6 +289,11 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
                 : widget.work.subtitle;
             return CallbackShortcuts(
               bindings: {
+                if (!_continuous)
+                  const SingleActivator(LogicalKeyboardKey.digit0): _resetZoom,
+                if (pages.length > 1)
+                  const SingleActivator(LogicalKeyboardKey.keyM):
+                      _toggleReading,
                 const SingleActivator(LogicalKeyboardKey.escape): () =>
                     Navigator.of(context).maybePop(),
                 const SingleActivator(LogicalKeyboardKey.arrowLeft): () =>
@@ -292,6 +336,43 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
                               ],
                             ),
                           ),
+                          if (!_continuous && pages.isNotEmpty)
+                            ListenableBuilder(
+                              listenable: _zoom,
+                              builder: (context, _) => TextButton(
+                                onPressed: _resetZoom,
+                                child: Tooltip(
+                                  message: '重置缩放 (0)',
+                                  child: Text(
+                                    '${(_zoom.value.getMaxScaleOnAxis() * 100).round()}%',
+                                  ),
+                                ),
+                              ),
+                            ),
+                          if (!_continuous &&
+                              snapshot.data?.originals.elementAtOrNull(_page) !=
+                                  null)
+                            Tooltip(
+                              message: _original ? '切回预览图' : '查看原图',
+                              child: TextButton.icon(
+                                onPressed: () =>
+                                    setState(() => _original = !_original),
+                                icon: Icon(
+                                  _original
+                                      ? Icons.hd_rounded
+                                      : Icons.hd_outlined,
+                                ),
+                                label: Text(_original ? '切回预览' : '原图'),
+                              ),
+                            ),
+                          if (pages.length > 1)
+                            IconButton(
+                              tooltip: _continuous ? '单页看图 (M)' : '连续阅读 (M)',
+                              onPressed: _toggleReading,
+                              isSelected: _continuous,
+                              icon: const Icon(Icons.view_day_outlined),
+                              selectedIcon: const Icon(Icons.view_day_rounded),
+                            ),
                           if (details != null && discover != null)
                             IconButton(
                               tooltip: _info ? '收起作品信息' : '展开作品信息',
@@ -317,33 +398,16 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
                         children: [
                           Expanded(
                             child: pages.isNotEmpty
-                                ? PageView.builder(
-                                    controller: _controller,
-                                    physics:
-                                        const NeverScrollableScrollPhysics(),
-                                    onPageChanged: (page) =>
-                                        _pageChanged(page, details),
-                                    itemCount: pages.length,
-                                    itemBuilder: (context, index) => Padding(
-                                      padding: const EdgeInsets.fromLTRB(
-                                        28,
-                                        6,
-                                        28,
-                                        6,
-                                      ),
-                                      child: ClipRect(
-                                        child: InteractiveViewer(
-                                          minScale: 1,
-                                          maxScale: 6,
-                                          child: GalleryImage(
-                                            picture: pages[index],
-                                            fit: BoxFit.contain,
-                                            showErrors: true,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  )
+                                ? _continuous
+                                      ? MangaReader(
+                                          key: _reader,
+                                          pages: pages,
+                                          aspects: snapshot.requireData.aspects,
+                                          page: _page,
+                                          onChanged: (index) =>
+                                              _pageChanged(index, details),
+                                        )
+                                      : _singlePage(snapshot.requireData)
                                 : Center(
                                     child:
                                         snapshot.hasError &&

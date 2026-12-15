@@ -42,6 +42,7 @@ def serialize(item: PixivItem) -> dict:
         "bookmarked": item.bookmarked,
         "cover": {"url": item.image_url, "fallback": item.fallback_url},
         "thumbnail": item.thumbnail_url,
+        "original": item.original_url,
     }
 
 

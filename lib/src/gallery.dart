@@ -1204,6 +1204,14 @@ class _GalleryHomeState extends State<GalleryHome> {
               final artwork = await widget.source.details(work);
               return (
                 details: artwork.work,
+                aspects: [for (final page in artwork.pages) page.aspect],
+                originals: [
+                  for (final page in artwork.pages)
+                    if (page.originalUrl.isNotEmpty)
+                      _remotePicture((url: page.originalUrl, fallback: ''))
+                    else
+                      null,
+                ],
                 pictures: artwork.pages
                     .map((page) => _picture(page, 2400))
                     .toList(),
@@ -1221,6 +1229,8 @@ class _GalleryHomeState extends State<GalleryHome> {
           return (
             details: null,
             pictures: [_picture(work, 2400)],
+            aspects: [work.aspect],
+            originals: <GalleryPicture?>[null],
             thumbnails: <GalleryPicture>[],
           );
         },

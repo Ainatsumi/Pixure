@@ -84,6 +84,7 @@ class PixivItem(ImageItem):
     image_url: str = ""
     fallback_url: str = ""
     thumbnail_url: str = ""
+    original_url: str = ""
     page_index: int = 0
     bookmarked: bool | None = None
 
@@ -632,7 +633,7 @@ class PixivGallery:
             items.append(PixivItem(
                 path=self._cache_path(url), work_id=work, title=item.name, author=item.author,
                 width=page.width, height=page.height, image_url=url,
-                thumbnail_url=_image_url(page.thumbnail), page_index=index,
+                thumbnail_url=_image_url(page.thumbnail), original_url=page.url, page_index=index,
             ))
         return items
 

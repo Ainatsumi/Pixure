@@ -25,6 +25,7 @@ const work = PixivWork(
   height: 650,
   pageCount: 3,
   cover: (url: 'demo', fallback: ''),
+  originalUrl: 'full-resolution',
 );
 
 class _FixtureSource implements PixivSource, LocalLibrary {
@@ -206,8 +207,12 @@ class _FixtureSource implements PixivSource, LocalLibrary {
   }
 
   @override
-  Future<String> image(PixivImageRef image) async =>
-      File('assets/pixure.png').absolute.path;
+  Future<String> image(PixivImageRef image) async {
+    imageRequests.add(image.url);
+    return File('assets/pixure.png').absolute.path;
+  }
+
+  final imageRequests = <String>[];
 
   @override
   Future<String> download(
@@ -239,6 +244,65 @@ Future<void> _chooseRanking(WidgetTester tester, String label) async {
 }
 
 void main() {
+  testWidgets(
+    'Original, zoom reset and continuous reading preserve page and download target',
+    (tester) async {
+      final source = _FixtureSource();
+      await tester.pumpWidget(
+        PixureApp(
+          source: source,
+          localLibrary: source,
+          layouts: GalleryLayouts(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), work.id);
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      Future<void> click(String name) async {
+        await tester.tap(find.byTooltip(name));
+        await tester.pumpAndSettle();
+      }
+
+      expect(source.imageRequests, isNot(contains('full-resolution')));
+      await click('查看原图');
+      expect(source.imageRequests, contains('full-resolution'));
+      expect(source.downloadPages, isEmpty);
+      await tester.sendEventToBinding(
+        PointerScrollEvent(
+          position: tester.getCenter(find.byType(InteractiveViewer)),
+          scrollDelta: const Offset(0, -140),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('100%'), findsNothing);
+      await tester.sendKeyEvent(LogicalKeyboardKey.digit0);
+      await tester.pumpAndSettle();
+      expect(find.text('100%'), findsOneWidget);
+      await click('下一页');
+      await click('连续阅读 (M)');
+      expect(find.text('2 / 3'), findsOneWidget);
+      await click('跳到第 3 页');
+      expect(find.text('3 / 3'), findsOneWidget);
+      await tester.sendEventToBinding(
+        PointerScrollEvent(
+          position: tester.getCenter(find.byType(Scaffold).last),
+          scrollDelta: const Offset(0, -180),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('2 / 3'), findsOneWidget);
+      await tester.tap(find.text('下载原图'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('下载当前页'));
+      await tester.pumpAndSettle();
+      expect(source.downloadPages, [1]);
+      await click('单页看图 (M)');
+      expect(find.text('2 / 3'), findsOneWidget);
+      expect(find.byType(InteractiveViewer), findsOneWidget);
+    },
+  );
+
   test('Search history, muted tags and suggestions persist locally', () async {
     final dir = await Directory.systemTemp.createTemp('pixure-search-');
     addTearDown(() => dir.delete(recursive: true));
