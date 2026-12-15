@@ -234,6 +234,70 @@ Future<void> _chooseRanking(WidgetTester tester, String label) async {
 }
 
 void main() {
+  testWidgets('Wheel paging, failure stop, return jump and manual mode', (
+    tester,
+  ) async {
+    final layouts = GalleryLayouts();
+    var fail = true;
+    final source = _FixtureSource()
+      ..feedResponse = (query, page) {
+        if (page == 2 && fail) throw const PixivException('连接中断');
+        return (
+          works: List.generate(
+            30,
+            (i) => PixivWork(
+              id: '$page-$i',
+              title: '图 $page-$i',
+              author: work.author,
+              width: 500,
+              height: 650,
+              pageCount: 1,
+              cover: work.cover,
+            ),
+          ),
+          more: page < 3,
+        );
+      };
+    await tester.pumpWidget(
+      PixureApp(source: source, localLibrary: source, layouts: layouts),
+    );
+    await tester.pumpAndSettle();
+    final position = tester
+        .widget<CustomScrollView>(find.byType(CustomScrollView))
+        .controller!
+        .position;
+    Future<void> wheel() async {
+      position.jumpTo(position.maxScrollExtent - 130);
+      await tester.pumpAndSettle();
+      position.pointerScroll(80);
+      await tester.pumpAndSettle();
+    }
+
+    await wheel();
+    expect(find.text('重试加载更多'), findsOneWidget);
+    await wheel();
+    expect(source.requests, [('', 1), ('', 2)]);
+    fail = false;
+    await tester.tap(find.text('重试加载更多'));
+    await tester.pumpAndSettle();
+    final saved = position.pixels;
+    await tester.tap(find.byTooltip('回到顶部'));
+    await tester.pumpAndSettle();
+    expect(position.pixels, 0);
+    await tester.tap(find.byTooltip('返回刚才位置'));
+    await tester.pumpAndSettle();
+    expect(position.pixels, closeTo(saved, 1));
+    await layouts.change(GalleryOption.manualPaging);
+    await wheel();
+    expect(source.requests, [('', 1), ('', 2), ('', 2)]);
+    await layouts.change(GalleryOption.manualPaging);
+    await wheel();
+    await wheel();
+    expect(source.requests.last, ('', 3));
+    expect(source.requests, hasLength(4));
+    expect(find.text('加载更多'), findsNothing);
+  });
+
   testWidgets('Star gallery sidebar, artwork actions and recommendations', (
     tester,
   ) async {

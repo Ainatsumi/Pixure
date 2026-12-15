@@ -12,6 +12,7 @@ import 'download_queue.dart';
 import 'gallery_image.dart';
 import 'gallery_chrome.dart';
 import 'gallery_tile.dart';
+import 'gallery_scroll.dart';
 import 'gallery_layouts.dart';
 import 'local_library.dart';
 import 'pixiv_history.dart';
@@ -76,6 +77,7 @@ class _PixivFeed {
   var page = 0;
   var loading = false;
   var more = false;
+  var generation = 0;
   var bookmarkRevision = 0;
   var bookmarkOffsetsChanged = false;
 }
@@ -489,6 +491,7 @@ class _GalleryHomeState extends State<GalleryHome> {
                 feed.kind == PixivFeedKind.bookmarks || work.bookmarked == true;
           }
         }
+        if (actualPage == 1 || ownerChanged || rebuild) feed.generation++;
         feed.entries = unique.values.toList();
         feed.selected = unique[feed.selected?.id];
         feed.remainingSimilarIds = similar?.remaining;
@@ -1970,9 +1973,26 @@ class _GalleryHomeState extends State<GalleryHome> {
       feed == null ? GallerySource.local : GallerySource.pixiv,
     );
     final selected = feed == null ? _localSelected : feed.selected;
-    return Scrollbar(
+    return GalleryScroll(
       key: ObjectKey(controller),
       controller: controller,
+      generation: feed?.generation ?? _localRoot,
+      onNearEnd: feed == null
+          ? null
+          : () {
+              if (_isLocal ||
+                  feed != _feed ||
+                  !_showPersonalContent ||
+                  _loggingIn ||
+                  feed.loading ||
+                  feed.failure != null ||
+                  !feed.more ||
+                  widget.layouts.enabled(GalleryOption.manualPaging) ||
+                  ModalRoute.isCurrentOf(context) != true) {
+                return;
+              }
+              unawaited(_load(feed, page: feed.page + 1));
+            },
       child: LayoutBuilder(
         builder: (context, constraints) {
           final compact = widget.layouts.enabled(GalleryOption.compact);

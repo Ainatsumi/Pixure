@@ -7,7 +7,14 @@ import 'app_storage.dart';
 
 enum GallerySource { pixiv, local }
 
-enum GalleryOption { collapsed, compact, hideTitles, hideFeature, hideInfo }
+enum GalleryOption {
+  collapsed,
+  compact,
+  manualPaging,
+  hideTitles,
+  hideFeature,
+  hideInfo,
+}
 
 class GalleryLayouts extends ChangeNotifier {
   final _options = <GalleryOption>{};

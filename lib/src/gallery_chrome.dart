@@ -292,6 +292,12 @@ class GallerySettings extends StatelessWidget {
                         GalleryOption.compact,
                       ),
                       option(
+                        Icons.playlist_add_rounded,
+                        '接近底部时自动加载',
+                        GalleryOption.manualPaging,
+                        inverse: true,
+                      ),
+                      option(
                         Icons.title_rounded,
                         '显示作品标题与作者',
                         GalleryOption.hideTitles,
