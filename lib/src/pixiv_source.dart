@@ -66,6 +66,7 @@ class PixivWork extends GalleryEntry {
     'pageCount': pageCount,
     'cover': {'url': cover.url, 'fallback': cover.fallback},
     'thumbnail': thumbnailUrl,
+    'tags': tags,
   };
 
   PixivImageRef get thumbnail =>
@@ -129,6 +130,10 @@ typedef PixivSearchFilters = ({
   DateTime? start,
   DateTime? end,
   bool exactTag,
+  bool oldest,
+  bool safe,
+  bool excludeAI,
+  int minWidth,
 });
 
 enum PixivSearchType {
@@ -145,6 +150,10 @@ const PixivSearchFilters defaultPixivSearchFilters = (
   start: null,
   end: null,
   exactTag: false,
+  oldest: false,
+  safe: false,
+  excludeAI: false,
+  minWidth: 0,
 );
 
 enum PixivFeedKind {
@@ -202,6 +211,7 @@ enum PixivLoginStatus {
 }
 
 abstract interface class PixivSource {
+  Future<List<String>> searchTags({String? word});
   Future<String> downloadRoot();
   Future<PixivLoginStatus> loginStatus();
   Future<PixivLoginStatus> login();

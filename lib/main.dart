@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'src/gallery.dart';
+import 'src/search_preferences.dart';
 import 'src/download_queue.dart';
 import 'src/gallery_layouts.dart';
 import 'src/local_library.dart';
@@ -18,6 +19,7 @@ Future<void> main() async {
       localLibrary: bridge,
       layouts: layouts,
       history: history,
+      preferences: await SearchPreferences.load(),
       downloads: await DownloadQueue.load(bridge),
     ),
   );
@@ -29,6 +31,7 @@ class PixureApp extends StatelessWidget {
     required this.localLibrary,
     required this.layouts,
     this.history,
+    this.preferences,
     this.downloads,
     super.key,
   });
@@ -37,6 +40,7 @@ class PixureApp extends StatelessWidget {
   final LocalLibrary localLibrary;
   final GalleryLayouts layouts;
   final PixivHistory? history;
+  final SearchPreferences? preferences;
   final DownloadQueue? downloads;
 
   @override
@@ -85,6 +89,7 @@ class PixureApp extends StatelessWidget {
         localLibrary: localLibrary,
         layouts: layouts,
         history: history,
+        preferences: preferences,
         downloads: downloads,
       ),
     );

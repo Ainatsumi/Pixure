@@ -17,6 +17,10 @@ class _SearchFiltersDialogState extends State<SearchFiltersDialog> {
   late var _start = widget.filters.start;
   late var _end = widget.filters.end;
   late var _exactTag = widget.filters.exactTag;
+  late var _oldest = widget.filters.oldest;
+  late var _safe = widget.filters.safe;
+  late var _excludeAI = widget.filters.excludeAI;
+  late var _minWidth = widget.filters.minWidth;
 
   DateTime _daysAgo(int days) =>
       DateTime(_today.year, _today.month, _today.day - days);
@@ -114,6 +118,41 @@ class _SearchFiltersDialogState extends State<SearchFiltersDialog> {
                 value: _exactTag,
                 onChanged: (enabled) => setState(() => _exactTag = enabled),
               ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('仅全年龄'),
+                value: _safe,
+                onChanged: (v) => setState(() => _safe = v),
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('排除 AI 生成'),
+                value: _excludeAI,
+                onChanged: (v) => setState(() => _excludeAI = v),
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('从旧到新'),
+                value: _oldest,
+                onChanged: (v) => setState(() => _oldest = v),
+              ),
+              Row(
+                children: [
+                  const Text('最小宽度'),
+                  const Spacer(),
+                  DropdownButton<int>(
+                    value: _minWidth,
+                    items: [
+                      for (final width in [0, 1200, 1800, 3000])
+                        DropdownMenuItem(
+                          value: width,
+                          child: Text(width == 0 ? '不限' : '$width px'),
+                        ),
+                    ],
+                    onChanged: (v) => setState(() => _minWidth = v!),
+                  ),
+                ],
+              ),
             ],
           ),
         ),
@@ -128,9 +167,16 @@ class _SearchFiltersDialogState extends State<SearchFiltersDialog> {
           child: const Text('取消'),
         ),
         FilledButton(
-          onPressed: () => Navigator.of(
-            context,
-          ).pop((type: _type, start: _start, end: _end, exactTag: _exactTag)),
+          onPressed: () => Navigator.of(context).pop((
+            type: _type,
+            start: _start,
+            end: _end,
+            exactTag: _exactTag,
+            oldest: _oldest,
+            safe: _safe,
+            excludeAI: _excludeAI,
+            minWidth: _minWidth,
+          )),
           child: const Text('应用筛选'),
         ),
       ],

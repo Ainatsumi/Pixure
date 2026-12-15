@@ -90,6 +90,16 @@ class PythonPixiv implements PixivSource, LocalLibrary {
   }
 
   @override
+  Future<List<String>> searchTags({String? word}) async {
+    final result = await _request(
+      'searchTags',
+      arguments: {'word': ?word},
+      timeout: const Duration(seconds: 16),
+    );
+    return (result as List).cast<String>();
+  }
+
+  @override
   Future<PixivBatch> works(
     String query,
     int page, {
@@ -106,6 +116,10 @@ class PythonPixiv implements PixivSource, LocalLibrary {
           'filters': {
             'type': filters.type.name,
             'exactTag': filters.exactTag,
+            'oldest': filters.oldest,
+            'safe': filters.safe,
+            'excludeAI': filters.excludeAI,
+            'minWidth': filters.minWidth,
             'start': filters.start?.toIso8601String().split('T').first,
             'end': filters.end?.toIso8601String().split('T').first,
           },

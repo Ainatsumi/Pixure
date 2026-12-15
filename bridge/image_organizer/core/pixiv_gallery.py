@@ -44,6 +44,10 @@ class PixivSearchFilters:
     exact_tag: bool = False
     start: date | None = None
     end: date | None = None
+    oldest: bool = False
+    safe: bool = False
+    exclude_ai: bool = False
+    min_width: int = 0
 
     @classmethod
     def from_wire(cls, value):
@@ -62,7 +66,11 @@ class PixivSearchFilters:
             raise ValueError("无效的 Pixiv 搜索日期。") from error
         if start is not None and end is not None and start > end:
             raise ValueError("起始日期应早于或等于结束日期。")
-        return cls(work_type, exact_tag, start, end)
+        flags = [value.get(key, False) for key in ("oldest", "safe", "excludeAI")]
+        width = value.get("minWidth", 0)
+        if any(type(flag) is not bool for flag in flags) or type(width) is not int or width not in (0, 1200, 1800, 3000):
+            raise ValueError("无效的 Pixiv 高级筛选。")
+        return cls(work_type, exact_tag, start, end, *flags, width)
 
 
 @dataclass
@@ -268,12 +276,37 @@ class PixivGallery:
             return self._list_items(rows.values()), rest
         return self._list_items(rows[i] for i in batch if i in rows), remaining[size:]
 
+    @staticmethod
+    def search_tags(word=None):
+        if word is None:
+            path = "/ajax/search/suggestion?lang=zh"
+        else:
+            if not isinstance(word, str) or not 2 <= len(word.strip()) <= 80:
+                return []
+            path = "/rpc/cps.php?" + urlencode({"keyword": word, "lang": "zh"})
+        request = Request(_PIXIV + path, headers={"Referer": _PIXIV + "/", "User-Agent": "Mozilla/5.0"})
+        with build_opener(_NoRedirect()).open(request, timeout=12) as response:
+            data = json.load(response)
+        if word is None:
+            rows = data["body"]["popularTags"]["illust"]
+            field = "tag"
+        else:
+            rows = data["candidates"]
+            field = "tag_name"
+        return list(dict.fromkeys(row[field].strip() for row in rows
+                    if isinstance(row, dict) and isinstance(row.get(field), str) and row[field].strip()))
+
     def _search_works(self, browser, query, page, filters):
         endpoint, work_type, result_key = _SEARCH_TYPES[filters.work_type]
         params = {
-            "word": query, "order": "date_d", "mode": "all", "p": page, "type": work_type,
+            "word": query, "order": "date" if filters.oldest else "date_d",
+            "mode": "safe" if filters.safe else "all", "p": page, "type": work_type,
             "s_mode": "s_tag_full" if filters.exact_tag else "s_tag",
         }
+        if filters.exclude_ai:
+            params["ai_type"] = 1
+        if filters.min_width:
+            params["wlt"] = filters.min_width
         if filters.start is not None:
             params["scd"] = filters.start.isoformat()
         if filters.end is not None:
@@ -519,6 +552,7 @@ class PixivGallery:
                 date = 0
             items.append(PixivItem(
                 path=self._cache_path(thumbnail), work_id=work, title=row.get("title") or work,
+                tags=tuple(tag for tag in (row.get("tags") or []) if isinstance(tag, str)),
                 bookmarked=isinstance(row["bookmarkData"], dict) if "bookmarkData" in row else None,
                 author=row.get("userName") or row.get("user_name") or "",
                 page_count=int(row.get("pageCount") or row.get("illust_page_count") or 1),

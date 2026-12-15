@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pixure/main.dart';
+import 'package:pixure/src/search_preferences.dart';
 import 'package:pixure/src/download_queue.dart';
 import 'package:pixure/src/gallery_layouts.dart';
 import 'package:pixure/src/local_library.dart';
@@ -126,6 +127,10 @@ class _FixtureSource implements PixivSource, LocalLibrary {
   }
 
   @override
+  Future<List<String>> searchTags({String? word}) async =>
+      word == null ? ['热门测试'] : ['在线测试'];
+
+  @override
   Future<PixivBatch> works(
     String query,
     int page, {
@@ -234,6 +239,65 @@ Future<void> _chooseRanking(WidgetTester tester, String label) async {
 }
 
 void main() {
+  test('Search history, muted tags and suggestions persist locally', () async {
+    final dir = await Directory.systemTemp.createTemp('pixure-search-');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = File('${dir.path}/search.json');
+    final prefs = SearchPreferences(file)..online = false;
+    prefs.blocked.add('示例标签');
+    await prefs.record('猫');
+    await prefs.record('花');
+    await prefs.record('猫');
+    final loaded = await SearchPreferences.load(file: file);
+    expect(loaded.history, ['猫', '花']);
+    expect(loaded.online, isFalse);
+    expect(loaded.hidden(PixivWork.fromJson(work.toHistoryJson())), isTrue);
+    loaded.history.clear();
+    await loaded.save();
+    expect((await SearchPreferences.load(file: file)).history, isEmpty);
+  });
+
+  testWidgets('Discover tags, unblock a full hidden page and manage history', (
+    tester,
+  ) async {
+    final source = _FixtureSource();
+    final prefs = SearchPreferences();
+    prefs.blocked.add('示例标签');
+    await tester.pumpWidget(
+      PixureApp(
+        source: source,
+        localLibrary: source,
+        layouts: GalleryLayouts(),
+        preferences: prefs,
+      ),
+    );
+    await tester.pumpAndSettle();
+    Future<void> click(Finder finder) async {
+      await tester.ensureVisible(finder.first);
+      await tester.tap(finder.first);
+      await tester.pumpAndSettle();
+    }
+
+    expect(find.textContaining('均被标签屏蔽'), findsOneWidget);
+    await click(find.text('加载更多'));
+    expect(source.requests.last, ('', 2));
+    await click(find.byTooltip('发现'));
+    expect(find.text('热门测试'), findsOneWidget);
+    await click(find.text('标签屏蔽 · 1'));
+    await click(find.byTooltip('解除屏蔽'));
+    await click(find.text('关闭'));
+    expect(find.byKey(const ValueKey('work-hit-12345')), findsOneWidget);
+    await tester.enterText(find.byType(TextField), '测试');
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+    await click(find.text('在线测试'));
+    expect(prefs.history, ['在线测试']);
+    await click(find.byTooltip('发现'));
+    await click(find.byTooltip('删除记录'));
+    expect(prefs.history, isEmpty);
+    await click(find.text('关闭'));
+  });
+
   testWidgets('Wheel paging, failure stop, return jump and manual mode', (
     tester,
   ) async {
@@ -356,6 +420,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byTooltip('关闭预览'), findsNothing);
     await tester.enterText(find.byType(TextField), '初音');
+    await tester.pump(const Duration(milliseconds: 400));
     await tester.pumpAndSettle();
     await click(find.text('初音ミク'));
     expect(source.searchRequests.single.$1, '初音ミク');
@@ -454,6 +519,9 @@ void main() {
       await click(find.text('漫画'));
       await click(find.text('近 30 天'));
       await click(find.text('精确标签'));
+      await click(find.text('仅全年龄'));
+      await click(find.text('排除 AI 生成'));
+      await click(find.text('从旧到新'));
       await click(find.text('应用筛选'));
       expect(source.searchRequests, isEmpty);
 
@@ -470,6 +538,10 @@ void main() {
           start: DateTime(today.year, today.month, today.day - 29),
           end: today,
           exactTag: true,
+          oldest: true,
+          safe: true,
+          excludeAI: true,
+          minWidth: 0,
         ),
       ));
 
@@ -501,7 +573,9 @@ void main() {
 
       await click(find.byTooltip('搜索筛选'));
       expect(
-        tester.widget<SwitchListTile>(find.byType(SwitchListTile)).value,
+        tester
+            .widget<SwitchListTile>(find.widgetWithText(SwitchListTile, '精确标签'))
+            .value,
         isTrue,
       );
       expect(

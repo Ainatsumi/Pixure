@@ -115,6 +115,11 @@ class Bridge:
         if operation == "similar":
             items, remaining = self.gallery.similar(request.get("work"), request.get("remaining"))
             return {"items": [serialize(item) for item in items], "remaining": remaining}
+        if operation == "searchTags":
+            try:
+                return self.gallery.search_tags(request.get("word"))
+            except (ValueError, KeyError, TypeError, OSError) as error:
+                raise OSError("无法获取 Pixiv 标签，稍后可重试。") from error
         if operation == "works":
             query = request.get("query", "")
             page = request.get("page", 1)
@@ -264,7 +269,7 @@ def main() -> None:
                 else:
                     worker = {
                         "image": images, "localPreview": images, "localScan": local,
-                        "download": downloads,
+                        "download": downloads, "searchTags": images,
                     }.get(operation, session)
                     worker.submit(bridge.execute, request)
         finally:

@@ -18,6 +18,8 @@ import 'local_library.dart';
 import 'pixiv_history.dart';
 import 'pixiv_source.dart';
 import 'search_filters.dart';
+import 'search_preferences.dart';
+import 'discover_dialog.dart';
 import 'viewer.dart';
 
 class GalleryHome extends StatefulWidget {
@@ -26,6 +28,7 @@ class GalleryHome extends StatefulWidget {
     required this.localLibrary,
     required this.layouts,
     this.history,
+    this.preferences,
     this.downloads,
     super.key,
   }) : _discovery = null,
@@ -40,12 +43,14 @@ class GalleryHome extends StatefulWidget {
     required this.localLibrary,
     required this.layouts,
   }) : history = null,
+       preferences = null,
        downloads = null;
 
   final PixivSource source;
   final LocalLibrary localLibrary;
   final GalleryLayouts layouts;
   final PixivHistory? history;
+  final SearchPreferences? preferences;
   final DownloadQueue? downloads;
   final PixivDiscovery? _discovery;
   final _GallerySession? _sharedSession;
@@ -89,7 +94,8 @@ typedef _BookmarkChange = ({
 });
 
 class _GallerySession extends ChangeNotifier {
-  _GallerySession(this.history, this.download);
+  _GallerySession(this.history, this.download, this.preferences);
+  final SearchPreferences preferences;
 
   final PixivHistory history;
   final DownloadQueue download;
@@ -130,6 +136,7 @@ class _GalleryHomeState extends State<GalleryHome> {
       _GallerySession(
         widget.history ?? PixivHistory(),
         widget.downloads ?? DownloadQueue(widget.source),
+        widget.preferences ?? SearchPreferences(),
       );
   final _rankings = {
     for (final kind in PixivFeedKind.values)
@@ -176,7 +183,11 @@ class _GalleryHomeState extends State<GalleryHome> {
   Object? _artworkLookup;
   var _preview = false;
   var _peek = false;
-  final _searchHistory = <String>[];
+  SearchPreferences get _prefs => _session.preferences;
+  String? _offeredFor;
+  VoidCallback? _cancelSuggestions;
+  String? _pendingWord;
+  final _tagCache = <String, List<String>>{};
 
   var _source = GallerySource.pixiv;
   var _openingFolder = false;
@@ -214,12 +225,12 @@ class _GalleryHomeState extends State<GalleryHome> {
   List<GalleryEntry> get _entries => _isLocal
       ? _localImages
       : _showPersonalContent
-      ? _feed.entries
+      ? _visibleEntries(_feed)
       : [];
   GalleryEntry? get _selection => _isLocal
       ? _localSelected
       : _showPersonalContent
-      ? _feed.selected
+      ? (_prefs.hidden(_feed.selected) ? null : _feed.selected)
       : null;
 
   @override
@@ -342,6 +353,7 @@ class _GalleryHomeState extends State<GalleryHome> {
       widget.source.close();
       _session.dispose();
     }
+    _cancelSuggestions?.call();
     _search.dispose();
     _searchFocus.dispose();
     for (final feed in _rankings.values) {
@@ -757,9 +769,7 @@ class _GalleryHomeState extends State<GalleryHome> {
   }
 
   void _searchKeyword(String value) {
-    _searchHistory.remove(value);
-    _searchHistory.insert(0, value);
-    if (_searchHistory.length > 10) _searchHistory.removeLast();
+    unawaited(_saveSearch(_prefs.record(value)));
     if (value == _lastSearch?.query &&
         _searchFilters == _lastSearch?.searchFilters) {
       _showFeed(_lastSearch!);
@@ -1396,64 +1406,93 @@ class _GalleryHomeState extends State<GalleryHome> {
     'ファンタジー',
   };
 
-  Iterable<String> _suggestions(TextEditingValue input) {
+  Future<void> _saveSearch(Future<void> write) async {
+    try {
+      await write;
+    } on FileSystemException {
+      if (mounted) _notice('搜索偏好仅在本次运行生效，无法写入本机');
+    }
+  }
+
+  Future<Iterable<String>> _suggestions(TextEditingValue input) async {
     final word = input.text.trim();
+    // Cursor changes also notify Autocomplete. Keep the original lookup alive.
+    if (_pendingWord == input.text) return const [];
+    _cancelSuggestions?.call();
+    _offeredFor = null;
     if (word.isEmpty || _isArtworkReference(word)) return const [];
     final query = word.toLowerCase();
-    final matches = {..._searchHistory, ..._topics}
+    final local = {
+      ..._prefs.history,
+      ..._topics,
+    }.where((tag) => tag.toLowerCase().contains(query));
+    List<String> remote = const [];
+    bool current() =>
+        mounted &&
+        _searchFocus.hasFocus &&
+        _search.text.trim() == word &&
+        _prefs.online;
+    if (word.runes.length >= 2 &&
+        word.length <= 80 &&
+        current() &&
+        (!input.composing.isValid || input.composing.isCollapsed)) {
+      final ready = Completer<bool>();
+      _pendingWord = input.text;
+      final timer = Timer(
+        const Duration(milliseconds: 350),
+        () => ready.complete(true),
+      );
+      _cancelSuggestions = () {
+        timer.cancel();
+        if (!ready.isCompleted) ready.complete(false);
+        _pendingWord = null;
+        _cancelSuggestions = null;
+      };
+      if (!await ready.future) return const [];
+      _cancelSuggestions = null;
+      _pendingWord = null;
+      if (current()) {
+        try {
+          remote =
+              _tagCache[word] ?? await widget.source.searchTags(word: word);
+          if (!current()) return const [];
+          if (_tagCache.length >= 40) _tagCache.remove(_tagCache.keys.first);
+          _tagCache[word] = remote;
+        } on PixivException {
+          // Keep local matches when Pixiv is unavailable.
+        }
+      }
+    }
+    if (!mounted || _search.text.trim() != word) return const [];
+    final matches = {...local.take(3), ...remote, ...local}
         .where(
-          (tag) =>
-              tag.toLowerCase() != query && tag.toLowerCase().contains(query),
+          (t) =>
+              t.toLowerCase() != query &&
+              !_prefs.blocked.contains(t.toLowerCase()),
         )
-        .take(5);
-    // Keep the typed query first so Enter still searches for exactly that text.
+        .take(8);
+    _offeredFor = word;
     return matches.isEmpty ? const [] : [word, ...matches];
   }
 
   Future<void> _discover() async {
+    _searchFocus.unfocus();
     final word = await showDialog<String>(
       context: context,
-      builder: (context) {
-        Widget tags(Iterable<String> words) => Wrap(
-          spacing: 8,
-          runSpacing: 6,
-          children: [
-            for (final word in words)
-              ActionChip(
-                label: Text(word, maxLines: 1, overflow: TextOverflow.ellipsis),
-                onPressed: () => Navigator.pop(context, word),
-              ),
-          ],
-        );
-        return AlertDialog(
-          title: const Text('发现'),
-          scrollable: true,
-          content: SizedBox(
-            width: 460,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (_searchHistory.isNotEmpty) ...[
-                  const Text('最近搜索'),
-                  const SizedBox(height: 8),
-                  tags(_searchHistory),
-                  const SizedBox(height: 18),
-                ],
-                const Text('探索标签'),
-                const SizedBox(height: 8),
-                tags(_topics.take(18)),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('关闭'),
-            ),
-          ],
-        );
-      },
+      builder: (_) => DiscoverDialog(
+        prefs: _prefs,
+        source: widget.source,
+        topics: _topics,
+        save: () {
+          _session.update(() {
+            if (_prefs.hidden(_feed.selected)) {
+              _feed.selected = null;
+              _peek = false;
+            }
+          });
+          unawaited(_saveSearch(_prefs.save()));
+        },
+      ),
     );
     if (mounted && word != null) {
       _switchSource(GallerySource.pixiv);
@@ -1635,12 +1674,17 @@ class _GalleryHomeState extends State<GalleryHome> {
       accepted = true;
       _searchFocus.unfocus();
       _submitSearch(text);
+      _cancelSuggestions?.call();
     }
 
     final active =
         (_searchFilters.type == PixivSearchType.illustrations ? 0 : 1) +
         (_searchFilters.start != null || _searchFilters.end != null ? 1 : 0) +
-        (_searchFilters.exactTag ? 1 : 0);
+        (_searchFilters.exactTag ? 1 : 0) +
+        (_searchFilters.oldest ? 1 : 0) +
+        (_searchFilters.excludeAI ? 1 : 0) +
+        (_searchFilters.safe ? 1 : 0) +
+        (_searchFilters.minWidth > 0 ? 1 : 0);
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -1661,7 +1705,7 @@ class _GalleryHomeState extends State<GalleryHome> {
                     onSubmitted: (text) {
                       // Autocomplete only accepts a selection while its list is open.
                       accepted = false;
-                      select();
+                      if (_offeredFor == text.trim()) select();
                       if (!accepted) search(text);
                     },
                     decoration: InputDecoration(
@@ -1963,8 +2007,12 @@ class _GalleryHomeState extends State<GalleryHome> {
     );
   }
 
+  List<GalleryEntry> _visibleEntries(_PixivFeed feed) => _prefs.blocked.isEmpty
+      ? feed.entries
+      : feed.entries.where((e) => !_prefs.hidden(e)).toList();
+
   Widget _galleryView(_PixivFeed? feed) {
-    final entries = feed?.entries ?? _localImages;
+    final entries = feed == null ? _localImages : _visibleEntries(feed);
     if (entries.isEmpty) {
       return Center(child: _emptyState(feed));
     }
@@ -2129,6 +2177,8 @@ class _GalleryHomeState extends State<GalleryHome> {
         ? _localRoot == null
               ? '打开文件夹以浏览本地图片'
               : '未找到可浏览的图片'
+        : feed.entries.isNotEmpty
+        ? '当前作品均被标签屏蔽，可在「发现」中管理'
         : feed.more
         ? '这一页没有可浏览的作品'
         : feed.kind == PixivFeedKind.bookmarks
