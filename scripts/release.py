@@ -122,7 +122,10 @@ def native_windows_version(exe: Path) -> str:
     return run.stdout.strip()
 
 
-def gather(release: Path, project: Path, crt: Path | None, embedded: Path | None):
+def gather(release: Path, project: Path, crt: Path | None, embedded: Path | None,
+           *, system_vcrt: bool = False):
+    if system_vcrt and crt is not None:
+        raise ValueError("choose app-local C++ files or the system C++ runtime, not both")
     if is_link(release.lstat()) or is_link((release / "data").lstat()):
         raise ValueError("release and data directories must not be linked")
     sources = {name: check_file(release / name) for name in CORE}
@@ -155,6 +158,9 @@ def gather(release: Path, project: Path, crt: Path | None, embedded: Path | None
         if probe.returncode or not list(embedded.rglob("pillow-*.dist-info/licenses/LICENSE*")):
             raise ValueError("the embeddable distribution needs working Pillow and Pillow license files")
         for path in files_under(embedded):
+            if system_vcrt and path.name.casefold() in CRT:
+                # Upstream Python distributions can also carry Microsoft DLLs.
+                continue
             name = checked_name("runtime/python/" + path.relative_to(embedded).as_posix())
             if not allowed_member(name):
                 raise ValueError(f"unrecognized embedded Python runtime file: {name}")
@@ -166,7 +172,9 @@ def gather(release: Path, project: Path, crt: Path | None, embedded: Path | None
 
 def write_archive(output: Path, version: str, sources: dict[str, Path]) -> None:
     name = f"Pixure-{version}-windows-x64"
+    has_crt = any(PurePosixPath(name).name.casefold() in CRT for name in sources)
     manifest = {"format": IDENTITY, "version": version,
+                "msvcRuntime": "app-local" if has_crt else "system",
                 "files": {key: file_hash(value) for key, value in sorted(sources.items())}}
     output.parent.mkdir(exist_ok=True, parents=True)
     with output.open("xb") as stream, zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -206,6 +214,9 @@ def verify_archive(archive_path: Path, destination: Path) -> tuple[Path, str, in
             root != f"Pixure-{version}-windows-x64" or
             set(expected) != set(entries.values()) - {MANIFEST}):
             raise ValueError("manifest has wrong identity, version or file inventory")
+        if (manifest.get("msvcRuntime") == "system" and
+            any(PurePosixPath(name).name.casefold() in CRT for name in expected)):
+            raise ValueError("bundle declares a system C++ runtime but includes C++ DLLs")
         if archive.testzip() is not None:
             raise ValueError("ZIP checksum failure")
         for name, digest in expected.items():
@@ -247,6 +258,8 @@ def main() -> None:
     build.add_argument("--version", default=declared_version())
     build.add_argument("--vcrt", type=Path, help="optional, authorized official x64 Microsoft.VC143.CRT folder")
     build.add_argument("--embedded-python", type=Path, help="optional, licensed app-local embeddable Python with Pillow")
+    build.add_argument("--system-vcrt", action="store_true",
+                       help="exclude Microsoft C++ runtime DLLs even when upstream Python includes them")
     verify = sub.add_parser("verify")
     verify.add_argument("--archive", type=Path, required=True)
     verify.add_argument("--extract-to", type=Path, required=True, help="a new directory")
@@ -257,7 +270,8 @@ def main() -> None:
         if not VERSION.fullmatch(parsed.version) or native_windows_version(release / "pixure.exe") != parsed.version:
             raise ValueError("exe version must match the expected release version")
         output = parsed.output.absolute()
-        sources = gather(release, PROJECT, parsed.vcrt, parsed.embedded_python)
+        sources = gather(release, PROJECT, parsed.vcrt, parsed.embedded_python,
+                         system_vcrt=parsed.system_vcrt)
         write_archive(output, parsed.version, sources)
         checksum = file_hash(output)
         hash_path = output.with_suffix(output.suffix + ".sha256")

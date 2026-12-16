@@ -34,7 +34,7 @@ python -B scripts/release.py verify --archive build/local-pixure.zip --extract-t
 
 本轮独立试用包内置 CPython 3.14.11 和 Pillow 13.0.0。数据分别来自 [Python.org x64 embeddable ZIP](https://www.python.org/downloads/release/python-31411/) 和 [PyPI 的 CPython 3.14 Windows x64 wheel](https://pypi.org/project/pillow/13.0.0/#files)。随附 CPython 的 PSF 许可与 Pillow 的 MIT-CMU 和原始通知，见 runtime/python/LICENSE.txt、runtime/python/packages/pillow-13.0.0.dist-info/licenses/LICENSE 和 runtime/python/ORIGINS.json。
 
-随包部署的是未修改的 Microsoft x64 应用本地 C++ 运行库，来自 Visual Studio 2022 的 redistributable 文件夹，不包括调试或开发工具。微软组件遵照 [Microsoft C++ 运行库许可](https://visualstudio.microsoft.com/license-terms/) 与 [Visual Studio 可再分发文件范围](https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution)。Flutter 和 Dart 的第三方通知在 data/flutter_assets/NOTICES.Z。
+本机独立试用包曾用 Visual Studio 2022 的应用本地 C++ 运行库；公开 ZIP 使用 --system-vcrt，不附带微软 C++ DLL（包括官方 Python 压缩包中重复附带的 DLL）。目标机无该运行库时，从 [微软官方站点](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170) 安装 x64 版。Flutter 和 Dart 的第三方通知在 data/flutter_assets/NOTICES.Z。
 
 先按上游发布页核对两个下载文件的 SHA-256，再在一次性位置用 python -B scripts/prepare_runtime.py --python-zip <ZIP> --pillow-wheel <WHL> --output <新目录> 离线展开。这一步保持 _pth 隔离，只加入包内 packages 路径；没有运行 pip 或修改系统。CPython ZIP 的 SHA-256 为 52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964，Pillow wheel 为 f7cbb7a64e7ec664775195e4f81923bc8a93d9451b963f844e59118f63147a7a。随后将新目录传给打包器的 --embedded-python；验证器会使用 ZIP 中同一解释器做桥接握手。
 

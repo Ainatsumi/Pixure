@@ -79,6 +79,25 @@ class ReleaseBundleTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             release.checked_name("data/python/credentials.json")
 
+    def test_system_runtime_package_excludes_upstream_msvc_dlls(self):
+        from types import SimpleNamespace
+        sources = self.fixture()
+        for relative, filename in release.DOCS.items():
+            self.write(filename, sources[relative].read_bytes())
+        stage = self.home / "source"
+        embedded = self.home / "embed"
+        embedded.mkdir()
+        for name in ("python.exe", "LICENSE.txt", "python314._pth", "python314.zip",
+                     "VCRUNTIME140_1.DLL"):
+            (embedded / name).write_bytes(b"fixture")
+        provenance = embedded / "packages/pillow-13.0.0.dist-info/licenses/LICENSE"
+        provenance.parent.mkdir(parents=True)
+        provenance.write_bytes(b"fixture license")
+        with patch.object(release.subprocess, "run", return_value=SimpleNamespace(returncode=0)):
+            result = release.gather(stage, stage, None, embedded, system_vcrt=True)
+        self.assertIn("runtime/python/python.exe", result)
+        self.assertNotIn("runtime/python/VCRUNTIME140_1.DLL", result)
+
     def test_native_bundle_has_no_user_data_by_default(self):
         runtime_home = str(self.home/"isolation")
         with patch.dict("os.environ", {"IMAGE_ORGANIZER_HOME":runtime_home}):

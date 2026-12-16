@@ -4,7 +4,7 @@
 
 ### 构建 17 · Windows 独立试用、安装和验证
 
-- 独立 ZIP 随包提供 Windows x64 CPython 3.14.11、Pillow 13.0.0 和应用本地 C++ 运行库，不要求安装 Flutter、Visual Studio 或另装 Python。在线操作仍需要 Edge。「设置 → 运行环境」可以重新检查；有多个本机解释器时会跳过缺依赖或握手失败的候选。
+- 公开 ZIP 随包提供 Windows x64 CPython 3.14.11 和 Pillow 13.0.0，不用安装 Flutter、Visual Studio 或另装 Python。公开包使用系统的 Microsoft Visual C++ x64 运行库，若系统没有请从微软安装。在线操作仍需要 Edge。「设置 → 运行环境」可以重新检查；有多个本机解释器时会跳过缺依赖或握手失败的候选。
 - 保留直接解压运行；也可按用户安装、升级、卸载。安装器先验证包内容及版本，保留下载与个人资料；发现程序目录里有额外文件或程序正在运行，会拒绝修改。
 - 67 项 Flutter、28 项 Python 回归和静态分析通过。Windows 隔离目录实测从构建 16 升到 17、启动包内 Python 和卸载，6 份模拟资料摘要未变。从干净 Git 检出重复通过回归和 Windows 附件验证；未在全新 Windows 主机验收，也未使用真实 Pixiv。
 

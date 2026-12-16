@@ -4,7 +4,7 @@ Pixure 的独立 Windows 客户端，支持 Pixiv 在线浏览和本地图库。
 
 ## Windows 测试版
 
-从 [GitHub Releases](https://github.com/Ainatsumi/Pixure/releases) 下载 Windows x64 ZIP 并完整解压，在解压目录运行 `pixure.exe`。旧版或不含 Python 的 ZIP 需要本机安装 Python 3.10 或更新版本及 Pillow；在线访问需要 Microsoft Edge。独立试用包自带 Python 与 Pillow。需要补装 Pillow 时可在解压目录运行 `python -m pip install -r requirements.txt` 安装 Pillow。
+从 [GitHub Releases](https://github.com/Ainatsumi/Pixure/releases) 下载 Windows x64 ZIP 并完整解压，在解压目录运行 `pixure.exe`。旧版或不含 Python 的 ZIP 需要本机安装 Python 3.10 或更新版本及 Pillow；在线访问需要 Microsoft Edge。Beta 9.1 公开包自带 Python 与 Pillow；若系统缺少 Microsoft Visual C++ x64 运行库，请先从 [微软官方站点](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170) 安装。需要补装 Pillow 时可在解压目录运行 `python -m pip install -r requirements.txt` 安装 Pillow。
 
 各版本的功能变更和验证记录见[更新报告](CHANGELOG.md)。
 
