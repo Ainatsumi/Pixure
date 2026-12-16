@@ -251,8 +251,13 @@
 - 最终 ZIP：build\Pixure-0.1.0-beta.9.1+17-windows-x64.zip，共 32,556,448 字节。SHA-256：9b648d7a60bacc0c97237803a5e2bfa85c4390ee4628cc102a6f69eee8d01681；200 个清单文件加随包清单，交付目录 201 个文件逐一校验。无外部 Python、Edge 缺失时验证包内解释器启动和合成 PNG 的 480 像素本地预览。
 - **仍未验收**：无开发环境的全新 Windows 主机。当前仅是在已有 Windows 主机上去掉开发 PATH、隔离用户资料和程序目录。对应 Git 基线 f14cada；隔离构建使用该基线的 Git 快照再覆盖当前本地源文件，因为没有提交，最终提交本身的新检出验收尚未进行。没有提交、推送或发布。
 
+## 2026-12-16 · 预发行前的干净 Git 检出
+
+- 从功能提交 6a64a10 的干净 detached 检出验证：67 项 Flutter、28 项 Python、Dart 静态分析和 Windows x64 Release 均通过。与上一个本地试用版本的区别是移除机器专属的 Python 回退；随包 CPython 和 Pillow 不变。打包用公开来源校验过的 158 个运行时文件，对 200 个清单文件、构建号和桥接握手作解包验证。
+- 新系统验收仍待进行，不能把空开发 PATH、本机隔离数据等同于全新 Windows 主机。预发行标签、最终提交和 ZIP 摘要以对应 GitHub Release 为准。
+
 ## 续做
 
 Pixiv 的已完成功能和验收标准见[功能目标](PIXIV_GOALS.md)。本地整理功能见[旧版移植待办](TODO.md)。
 
-当前公开发布版仍为 [v0.1.0-beta.9](https://github.com/Ainatsumi/Pixure/releases/tag/v0.1.0-beta.9)。2026-12-15 的独立审查问题见 [Beta 9.1 企划](PIXIV_GOALS.md#beta-91--稳定性与体验修复)。第四轮实现和本机隔离验收已通过；剩全新 Windows 与最终已提交源码的干净检出检查。没有开始后续功能或发布。
+当前公开发布版仍为 [v0.1.0-beta.9](https://github.com/Ainatsumi/Pixure/releases/tag/v0.1.0-beta.9)。2026-12-15 的独立审查问题见 [Beta 9.1 企划](PIXIV_GOALS.md#beta-91--稳定性与体验修复)。第四轮实现、本机隔离验收和干净 Git 检出已通过；剩全新 Windows 环境验收。没有开始后续功能。
