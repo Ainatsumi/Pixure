@@ -1,3 +1,5 @@
+import 'operation_cancellation.dart';
+
 abstract class GalleryEntry {
   const GalleryEntry();
 
@@ -13,6 +15,6 @@ abstract class GalleryEntry {
 
 typedef GalleryPicture = ({
   Object key,
-  Future<String> Function() load,
-  Future<String> Function()? refresh,
+  Future<String> Function(OperationCancellation, bool) load,
+  Future<String> Function(OperationCancellation, bool)? refresh,
 });

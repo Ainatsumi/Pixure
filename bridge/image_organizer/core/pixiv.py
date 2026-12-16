@@ -17,6 +17,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from PIL import Image
 
+from .performance import record
 from .edge_session import monitor_login, open_tab
 from .library import IMAGE_EXTS
 
@@ -181,6 +182,7 @@ def _read_pages(profile: Path, work: str, cancel) -> list[_Page]:
 def _read_artwork(profile: Path, work: str, cancel) -> _Artwork:
     work_url = f"{_PIXIV}/artworks/{work}"
     with open_tab(profile) as browser:
+        network = time.monotonic()
         if browser.call("Page.navigate", url=work_url).get("errorText"):
             raise OSError("无法打开 Pixiv 作品页，请检查网络连接。")
         deadline = time.monotonic() + 20
@@ -240,6 +242,7 @@ def _read_artwork(profile: Path, work: str, cancel) -> _Artwork:
                 }}
             }})()"""
         )
+        record("networkMs", network)
     if not isinstance(result, dict) or result.get("network"):
         raise OSError("读取 Pixiv 作品超时或连接中断。")
     if result.get("animated"):
@@ -355,6 +358,7 @@ def download_work(value: str, output: Path, profile: Path, on_progress=None, can
                 _download(page, staged, cancel)
                 _check_cancel(cancel)
                 receipt = _receipt(staged, page, work, number)
+                _check_cancel(cancel)
                 for suffix in range(1000):
                     try:
                         if os.name == "nt":

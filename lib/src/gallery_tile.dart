@@ -112,6 +112,36 @@ class _GalleryTileState extends State<GalleryTile> {
                       ),
                     ),
                   ),
+                if (!actions && w.subtitle.isNotEmpty)
+                  Positioned(
+                    top: 9,
+                    left: 9,
+                    right: 9,
+                    child: Align(
+                      alignment: Alignment.topLeft,
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: Colors.black87,
+                          borderRadius: BorderRadius.circular(7),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 3,
+                          ),
+                          child: Text(
+                            w.subtitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 11,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
                 if (widget.titles || hover)
                   Align(
                     alignment: Alignment.bottomCenter,

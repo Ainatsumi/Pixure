@@ -30,17 +30,24 @@ class MangaReaderState extends State<MangaReader> {
   ScrollController? controller;
   double width = 0;
   int? pending;
+  bool _jumping = false;
 
   void jump(int page) {
     final scroll = controller;
     if (scroll == null || !scroll.hasClients) return;
-    scroll.jumpTo(starts[page]);
+    // An explicit thumbnail or key jump selects that page even when more
+    // than one short image fits on screen.
+    pending = null;
+    _jumping = true;
+    try {
+      scroll.jumpTo(starts[page]);
+    } finally {
+      _jumping = false;
+    }
     if (page != widget.page) widget.onChanged(page);
   }
 
-  void _update() {
-    final scroll = controller!;
-    final offset = scroll.offset + 0.5;
+  int _pageAt(double offset) {
     var low = 0;
     var high = starts.length - 1;
     while (high - low > 1) {
@@ -51,12 +58,43 @@ class MangaReaderState extends State<MangaReader> {
         high = mid;
       }
     }
-    if (pending != null) {
-      pending = low;
+    return low;
+  }
+
+  int _visiblePage(double top, double height) {
+    final bottom = top + height;
+    final first = _pageAt(top);
+    var best = first;
+    var bestOverlap = 0.0;
+    for (var i = first; i < starts.length - 1 && starts[i] < bottom; i++) {
+      final overlap =
+          math.min(bottom, starts[i + 1] - 8) - math.max(top, starts[i]);
+      if (overlap > bestOverlap) {
+        best = i;
+        bestOverlap = overlap;
+      }
+    }
+    return best;
+  }
+
+  void _update() {
+    final scroll = controller;
+    if (_jumping ||
+        scroll == null ||
+        !scroll.hasClients ||
+        !scroll.position.hasContentDimensions) {
       return;
     }
-    if (widget.page == low) return;
-    pending = low;
+    final active = _visiblePage(
+      scroll.offset,
+      scroll.position.viewportDimension,
+    );
+    if (pending != null) {
+      pending = active;
+      return;
+    }
+    if (widget.page == active) return;
+    pending = active;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final page = pending;
       pending = null;
@@ -79,9 +117,13 @@ class MangaReaderState extends State<MangaReader> {
         final nextWidth = math.min(1040.0, math.max(1.0, bounds.maxWidth - 32));
         if (width != nextWidth) {
           final old = controller;
-          final fraction = old != null && old.hasClients
-              ? ((old.offset - starts[widget.page]) /
-                        (starts[widget.page + 1] - starts[widget.page]))
+          // Reflow about the true viewport top, not the reported page: the
+          // latter can now be the following page when both are visible.
+          final hasOffset = old != null && old.hasClients;
+          final anchor = hasOffset ? _pageAt(old.offset) : widget.page;
+          final fraction = hasOffset
+              ? ((old.offset - starts[anchor]) /
+                        (starts[anchor + 1] - starts[anchor]))
                     .clamp(0.0, 1.0)
               : 0.0;
           width = nextWidth;
@@ -89,10 +131,9 @@ class MangaReaderState extends State<MangaReader> {
           for (final aspect in widget.aspects) {
             starts.add(starts.last + width / aspect + 8);
           }
-          final top = starts[widget.page];
+          final top = starts[anchor];
           controller = ScrollController(
-            initialScrollOffset:
-                top + (starts[widget.page + 1] - top) * fraction,
+            initialScrollOffset: top + (starts[anchor + 1] - top) * fraction,
             keepScrollOffset: false,
           )..addListener(_update);
           if (old != null) {
@@ -123,6 +164,7 @@ class MangaReaderState extends State<MangaReader> {
                   padding: const EdgeInsets.only(bottom: 8),
                   child: GalleryImage(
                     picture: widget.pages[i],
+                    foreground: i == widget.page,
                     fit: BoxFit.contain,
                     showErrors: true,
                   ),

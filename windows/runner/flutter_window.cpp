@@ -21,7 +21,8 @@ void ActivateWindow(HWND window) {
   }
 }
 
-void PickFolder(HWND owner, flutter::MethodResult<flutter::EncodableValue>& result) {
+void PickFolder(HWND owner, const wchar_t* title,
+                flutter::MethodResult<flutter::EncodableValue>& result) {
   Microsoft::WRL::ComPtr<IFileOpenDialog> picker;
   HRESULT status = CoCreateInstance(CLSID_FileOpenDialog, nullptr,
                                     CLSCTX_INPROC_SERVER,
@@ -35,7 +36,7 @@ void PickFolder(HWND owner, flutter::MethodResult<flutter::EncodableValue>& resu
                                 FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
   }
   if (SUCCEEDED(status)) {
-    picker->SetTitle(L"\u9009\u62e9\u56fe\u7247\u6587\u4ef6\u5939");
+    picker->SetTitle(title);
     status = picker->Show(owner);
   }
   if (status == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
@@ -89,7 +90,11 @@ bool FlutterWindow::OnCreate() {
   desktop_channel_->SetMethodCallHandler(
       [this](const auto& call, auto result) {
         if (call.method_name() == "pickFolder") {
-          PickFolder(GetHandle(), *result);
+          PickFolder(GetHandle(),
+                     L"\u9009\u62e9\u56fe\u7247\u6587\u4ef6\u5939", *result);
+        } else if (call.method_name() == "pickDownloadFolder") {
+          PickFolder(GetHandle(),
+                     L"\u9009\u62e9\u4fdd\u5b58\u6587\u4ef6\u5939", *result);
         } else if (call.method_name() == "activate") {
           ActivateWindow(GetHandle());
           result->Success();

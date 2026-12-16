@@ -169,7 +169,7 @@ class _DiscoverDialogState extends State<DiscoverDialog> {
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
                     title: const Text('在线搜索建议'),
-                    subtitle: const Text('输入两个字符后向 Pixiv 查询候选标签'),
+                    subtitle: const Text('开启后，输入两个字符并停顿时会把输入词发送到 Pixiv'),
                     value: prefs.online,
                     onChanged: (v) => change(() => prefs.online = v),
                   ),

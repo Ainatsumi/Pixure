@@ -19,6 +19,15 @@ enum GalleryOption {
 class GalleryLayouts extends ChangeNotifier {
   final _options = <GalleryOption>{};
   int _accent = 0;
+  String? _downloadDirectory;
+  String? get downloadDirectory => _downloadDirectory;
+
+  Future<void> setDownloadDirectory(String? value) {
+    _downloadDirectory = value;
+    notifyListeners();
+    return _save();
+  }
+
   int get accent => _accent;
   bool enabled(GalleryOption option) => _options.contains(option);
 
@@ -41,8 +50,8 @@ class GalleryLayouts extends ChangeNotifier {
   final _masonry = {GallerySource.pixiv: true, GallerySource.local: false};
   Future<void> _writing = Future.value();
 
-  static Future<GalleryLayouts> load() async {
-    final file = appStateFile('layouts.json');
+  static Future<GalleryLayouts> load({File? storage}) async {
+    final file = storage ?? appStateFile('layouts.json');
     final layouts = GalleryLayouts._persistent(file);
     try {
       final data = jsonDecode(await file.readAsString());
@@ -50,6 +59,10 @@ class GalleryLayouts extends ChangeNotifier {
         if (data['accent'] case final int accent
             when accent >= 0 && accent < 3) {
           layouts._accent = accent;
+        }
+        if (data['downloadDirectory'] case final String path
+            when Directory(path).isAbsolute) {
+          layouts._downloadDirectory = path;
         }
         for (final option in GalleryOption.values) {
           if (data[option.name] == true) layouts._options.add(option);
@@ -81,6 +94,7 @@ class GalleryLayouts extends ChangeNotifier {
     final data = jsonEncode({
       ..._masonry.map((source, value) => MapEntry(source.name, value)),
       'accent': _accent,
+      if (_downloadDirectory != null) 'downloadDirectory': _downloadDirectory,
       for (final option in _options) option.name: true,
     });
     final write = _writing.then((_) => replaceStateFile(file, data));

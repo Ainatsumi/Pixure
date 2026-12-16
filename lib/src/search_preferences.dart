@@ -9,7 +9,7 @@ class SearchPreferences {
   final File? _file;
   final history = <String>[];
   final blocked = <String>{};
-  bool online = true;
+  bool online = false;
   Future<void> _writing = Future.value();
 
   static Future<SearchPreferences> load({File? file}) async {
@@ -24,7 +24,7 @@ class SearchPreferences {
         if (data['blocked'] case final List tags) {
           prefs.blocked.addAll(tags.whereType<String>());
         }
-        prefs.online = data['online'] != false;
+        prefs.online = data['online'] == true;
       }
     } on FileSystemException {
       // First launch.

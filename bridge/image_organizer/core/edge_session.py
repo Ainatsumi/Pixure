@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 from contextlib import contextmanager
+
+from .performance import record
 import hashlib
 from http.client import HTTPConnection
 import json
@@ -282,7 +284,10 @@ def monitor_login(profile: Path, url: str, observe) -> bool:
 
 @contextmanager
 def open_tab(profile: Path):
+    queued = time.monotonic()
     with _lock_profile(profile):
+        record("queueMs", queued)
+        started = time.monotonic()
         port_file = profile / "DevToolsActivePort"
         _clear_previous_session(port_file)
         process = subprocess.Popen(
@@ -294,6 +299,7 @@ def open_tab(profile: Path):
         try:
             port, path = _wait_for_tab(process, port_file)
             with _DevTools.connect(port, path) as browser:
+                record("edgeMs", started)
                 try:
                     yield browser
                 finally:

@@ -236,10 +236,13 @@ class GallerySettings extends StatelessWidget {
     required this.layouts,
     required this.save,
     required this.directory,
+    this.cache,
+    this.runtime,
   });
   final GalleryLayouts layouts;
   final ValueChanged<Future<void>> save;
   final VoidCallback directory;
+  final VoidCallback? cache, runtime;
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -325,11 +328,37 @@ class GallerySettings extends StatelessWidget {
                       color: palette.primary,
                     ),
                     title: const Text('原图保存位置'),
-                    subtitle: const Text('选择本次会话的下载目录'),
+                    subtitle: const Text('选择默认或临时下载目录'),
                     trailing: const Icon(Icons.chevron_right_rounded),
                     onTap: directory,
                   ),
                 ),
+                if (cache != null)
+                  Card(
+                    child: ListTile(
+                      leading: Icon(
+                        Icons.storage_rounded,
+                        color: palette.primary,
+                      ),
+                      title: const Text('预览缓存'),
+                      subtitle: const Text('按类别查看占用、限制容量或清理'),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: cache,
+                    ),
+                  ),
+                if (runtime != null)
+                  Card(
+                    child: ListTile(
+                      leading: Icon(
+                        Icons.build_circle_outlined,
+                        color: palette.primary,
+                      ),
+                      title: const Text('运行环境'),
+                      subtitle: const Text('检查 Python、Pillow、Edge 和桥接'),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: runtime,
+                    ),
+                  ),
               ],
             ),
           ),

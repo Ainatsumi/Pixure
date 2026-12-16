@@ -1,4 +1,5 @@
 import 'gallery_entry.dart';
+import 'operation_cancellation.dart';
 
 typedef Json = Map<String, dynamic>;
 typedef PixivImageRef = ({String url, String fallback});
@@ -220,7 +221,10 @@ enum PixivLoginStatus {
 }
 
 abstract interface class PixivSource {
-  Future<List<String>> searchTags({String? word});
+  Future<List<String>> searchTags({
+    String? word,
+    OperationCancellation? cancellation,
+  });
   Future<String> downloadRoot();
   Future<PixivLoginStatus> loginStatus();
   Future<PixivLoginStatus> login();
@@ -235,6 +239,7 @@ abstract interface class PixivSource {
     int page, {
     required PixivFeedKind kind,
     PixivSearchFilters filters = defaultPixivSearchFilters,
+    OperationCancellation? cancellation,
   });
   Future<PixivPersonalBatch> personal(
     PixivFeedKind kind,
@@ -242,8 +247,14 @@ abstract interface class PixivSource {
     int page, {
     String? expectedOwner,
   });
-  Future<PixivWork> artwork(String reference);
-  Future<PixivArtwork> details(PixivWork work);
+  Future<PixivWork> artwork(
+    String reference, {
+    OperationCancellation? cancellation,
+  });
+  Future<PixivArtwork> details(
+    PixivWork work, {
+    OperationCancellation? cancellation,
+  });
   Future<PixivBookmark> bookmark(PixivWork work);
   Future<PixivBookmark> setBookmark(
     PixivWork work,
@@ -251,12 +262,18 @@ abstract interface class PixivSource {
     PixivVisibility? visibility,
   );
   Future<String> accountId();
-  Future<String> image(PixivImageRef image, {bool refresh = false});
+  Future<String> image(
+    PixivImageRef image, {
+    bool refresh = false,
+    bool foreground = false,
+    OperationCancellation? cancellation,
+  });
   Future<String> download(
     PixivWork work, {
     String? directory,
     int? pageIndex,
     bool saveCopy = false,
+    OperationCancellation? cancellation,
     required DownloadProgress onProgress,
   });
   void close();

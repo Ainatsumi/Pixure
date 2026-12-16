@@ -5,14 +5,23 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 import 'app_storage.dart';
+import 'operation_cancellation.dart';
 import 'pixiv_source.dart';
 
-enum DownloadState { paused, waiting, running, failed, saved }
+enum DownloadState {
+  paused,
+  waiting,
+  running,
+  pausing,
+  cancelling,
+  failed,
+  saved,
+}
 
 class DownloadTask {
   DownloadTask(this.work, this.directory, this.pageIndex);
   final PixivWork work;
-  final String? directory;
+  String? directory;
   final int? pageIndex;
   DownloadState state = DownloadState.waiting;
   PixivDownloadProgress progress = (done: 0, total: 0, folder: null);
@@ -21,12 +30,15 @@ class DownloadTask {
   String? owner;
   bool saveCopy = false;
   bool needsLogin = false;
+  bool userPaused = false;
 
   String get scope => pageIndex == null ? '全部' : '第 ${pageIndex! + 1} 页';
   String get label => switch (state) {
     DownloadState.paused => needsLogin ? '等待验证账号' : '待继续',
     DownloadState.waiting => '排队中',
     DownloadState.running => '正在下载',
+    DownloadState.pausing => '正在暂停',
+    DownloadState.cancelling => '正在取消',
     DownloadState.failed => '下载失败',
     DownloadState.saved => '原图已保存',
   };
@@ -39,6 +51,7 @@ class DownloadTask {
     'pageIndex': pageIndex,
     'owner': owner,
     'needsLogin': needsLogin,
+    'userPaused': userPaused,
     'saveCopy': saveCopy,
   };
 
@@ -70,7 +83,8 @@ class DownloadTask {
       ..state = DownloadState.paused
       ..owner = json['owner'] as String?
       ..saveCopy = json['saveCopy'] == true
-      ..needsLogin = json['needsLogin'] == true;
+      ..needsLogin = json['needsLogin'] == true
+      ..userPaused = json['userPaused'] == true;
   }
 }
 
@@ -80,6 +94,8 @@ class DownloadQueue extends ChangeNotifier {
   final File? file;
   final tasks = <DownloadTask>[];
   DownloadTask? current;
+  OperationCancellation? _activeCancellation;
+  String? systemDirectory;
   VoidCallback? onLoginRequired;
   bool saveFailed = false;
   bool _blocked = false;
@@ -117,7 +133,7 @@ class DownloadQueue extends ChangeNotifier {
       }
       t.owner = verified;
       t.needsLogin = false;
-      t.state = DownloadState.waiting;
+      t.state = t.userPaused ? DownloadState.paused : DownloadState.waiting;
       t.error = null;
     }
     _save();
@@ -151,7 +167,13 @@ class DownloadQueue extends ChangeNotifier {
     final target = file;
     if (target == null) return;
     final data = jsonEncode(
-      tasks.where((t) => t.state != DownloadState.saved).toList(),
+      tasks
+          .where(
+            (t) =>
+                t.state != DownloadState.saved &&
+                t.state != DownloadState.cancelling,
+          )
+          .toList(),
     );
     _writes = _writes.then((_) async {
       try {
@@ -166,17 +188,35 @@ class DownloadQueue extends ChangeNotifier {
 
   Future<void> get flushed => _writes;
 
+  static String? _destinationKey(String? value) {
+    if (value == null) return null;
+    final windows = Platform.isWindows;
+    final path = Uri.file(value, windows: windows)
+        .normalizePath()
+        .toFilePath(windows: windows)
+        .replaceFirst(RegExp(r'[/\\]+$'), '');
+    return windows ? path.toLowerCase() : path;
+  }
+
+  bool _overlap(
+    PixivWork work,
+    String? directory,
+    int? pageIndex, {
+    DownloadTask? except,
+  }) => tasks.any(
+    (t) =>
+        !identical(t, except) &&
+        t.work.id == work.id &&
+        _destinationKey(t.directory ?? systemDirectory) ==
+            _destinationKey(directory ?? systemDirectory) &&
+        (t.pageIndex == pageIndex ||
+            t.pageIndex == null ||
+            pageIndex == null) &&
+        t.state != DownloadState.saved,
+  );
+
   bool add(PixivWork work, String? directory, int? pageIndex) {
-    if (_closed ||
-        tasks.any(
-          (t) =>
-              t.work.id == work.id &&
-              t.directory == directory &&
-              t.pageIndex == pageIndex &&
-              t.state != DownloadState.saved,
-        )) {
-      return false;
-    }
+    if (_closed || _overlap(work, directory, pageIndex)) return false;
     tasks.add(
       DownloadTask(work, directory, pageIndex)
         ..owner = account
@@ -188,6 +228,57 @@ class DownloadQueue extends ChangeNotifier {
     return true;
   }
 
+  void pause(DownloadTask task) {
+    if (_closed || !tasks.contains(task)) return;
+    if (task.state == DownloadState.waiting) {
+      task.userPaused = true;
+      task.state = DownloadState.paused;
+    } else if (task == current && task.state == DownloadState.running) {
+      task.userPaused = true;
+      task.state = DownloadState.pausing;
+      _activeCancellation?.cancel();
+    } else {
+      return;
+    }
+    _save();
+    notifyListeners();
+  }
+
+  void cancel(DownloadTask task) {
+    if (_closed || !tasks.contains(task) || task.state == DownloadState.saved) {
+      return;
+    }
+    if (task == current) {
+      task.state = DownloadState.cancelling;
+      _activeCancellation?.cancel();
+    } else {
+      tasks.remove(task);
+    }
+    _save();
+    notifyListeners();
+  }
+
+  bool relocate(DownloadTask task, String directory) {
+    if (_closed ||
+        !tasks.contains(task) ||
+        (task.state != DownloadState.failed &&
+            task.state != DownloadState.paused) ||
+        _overlap(task.work, directory, task.pageIndex, except: task)) {
+      return false;
+    }
+    if (_destinationKey(directory) !=
+        _destinationKey(task.directory ?? systemDirectory)) {
+      task.directory = directory;
+      task.progress = (done: 0, total: 0, folder: null);
+      task.error = null;
+      task.savedFolder = null;
+      task.saveCopy = false;
+      _save();
+      notifyListeners();
+    }
+    return true;
+  }
+
   void retry(DownloadTask task) {
     if (_closed ||
         !tasks.contains(task) ||
@@ -196,6 +287,7 @@ class DownloadQueue extends ChangeNotifier {
       return;
     }
     if (task.needsLogin) return;
+    task.userPaused = false;
     if (_blocked) {
       task.needsLogin = true;
       task.state = DownloadState.paused;
@@ -227,20 +319,31 @@ class DownloadQueue extends ChangeNotifier {
       if (next != null) {
         current = next;
         next.state = DownloadState.running;
-        unawaited(_run(next));
+        final cancellation = _activeCancellation = OperationCancellation();
+        unawaited(_run(next, cancellation));
       }
     }
     notifyListeners();
   }
 
-  Future<void> _run(DownloadTask task) async {
+  Future<void> _run(
+    DownloadTask task,
+    OperationCancellation cancellation,
+  ) async {
     await _writes;
     if (_closed) return;
+    const stopped = PixivException('下载已停止。', code: 'cancelled');
     try {
+      if (cancellation.cancelled) throw stopped;
       if ((signedIn || task.owner != null) && account == null) {
-        account = await source.accountId();
+        final owner = await Future.any([
+          source.accountId(),
+          cancellation.whenCancelled.then<String>((_) => throw stopped),
+        ]);
+        if (!_closed && !cancellation.cancelled) account = owner;
       }
       if (_closed) return;
+      if (cancellation.cancelled) throw stopped;
       if (_blocked || (task.owner != null && task.owner != account)) {
         task.needsLogin = true;
         task.state = DownloadState.paused;
@@ -253,15 +356,28 @@ class DownloadQueue extends ChangeNotifier {
         directory: task.directory,
         pageIndex: task.pageIndex,
         saveCopy: task.saveCopy,
+        cancellation: cancellation,
         onProgress: (progress) {
           if (_closed || current != task) return;
           task.progress = progress;
           notifyListeners();
         },
       );
-      task.state = DownloadState.saved;
+      // A stop requested after the final file was committed must never delete it.
+      if (task.state == DownloadState.cancelling) {
+        tasks.remove(task);
+      } else {
+        task.state = DownloadState.saved;
+      }
     } catch (error) {
-      if (!_closed && error is PixivException && error.requiresLogin) {
+      if (cancellation.cancelled) {
+        if (task.state == DownloadState.cancelling) {
+          tasks.remove(task);
+        } else {
+          task.error = null;
+          task.state = DownloadState.paused;
+        }
+      } else if (!_closed && error is PixivException && error.requiresLogin) {
         final first = !_blocked;
         pauseForLogin();
         task.needsLogin = true;
@@ -275,6 +391,7 @@ class DownloadQueue extends ChangeNotifier {
       if (!_closed) {
         if (task.state != DownloadState.paused) task.needsLogin = false;
         current = null;
+        _activeCancellation = null;
         _save();
         _advance();
       }
@@ -284,6 +401,7 @@ class DownloadQueue extends ChangeNotifier {
   @override
   void dispose() {
     _closed = true;
+    _activeCancellation?.cancel();
     super.dispose();
   }
 }

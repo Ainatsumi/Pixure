@@ -3,22 +3,23 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from hashlib import sha256
 import json
 from pathlib import Path
 import re
 import sys
-import tempfile
 import threading
+import time
 import traceback
-
-from PIL import Image, ImageOps
 
 # Source checkout and installed app both keep the core beside this script.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from image_organizer.config import default_home
-from image_organizer.core.library import scan_folder
+from image_organizer.core.local_images import local_preview, scan_local_batches
+from image_organizer.core.preview_cache import PreviewCache
+from image_organizer.core.edge_session import edge_executable
+from image_organizer.core.image_work import ImageWork
+from image_organizer.core import performance
 from image_organizer.core.pixiv import PixivLoginRequired, _ID, artwork_id
 from image_organizer.core.pixiv_gallery import (
     RANKING_MODES, PixivGallery, PixivItem, PixivRankingRestricted, PixivSearchFilters, _image_url,
@@ -50,10 +51,38 @@ def serialize(item: PixivItem) -> dict:
 class Bridge:
     def __init__(self) -> None:
         self.home = default_home()
-        self.gallery = PixivGallery(self.home)
-        self.local_cache = self.home / "thumbs" / "flutter-local"
+        self.preview_cache = PreviewCache(self.home)
+        self.gallery = PixivGallery(self.home, self.preview_cache)
+        self.local_cache = self.preview_cache.path("local", "")
         self.closed = threading.Event()
         self.output_lock = threading.Lock()
+        self.active_lock = threading.Lock()
+        self.active: dict[int, threading.Event] = {}
+        self.image_work: ImageWork | None = None
+
+    def register(self, request_id: int) -> threading.Event:
+        cancel = threading.Event()
+        with self.active_lock:
+            self.active[request_id] = cancel
+        return cancel
+
+    def cancel(self, request_id: int) -> None:
+        with self.active_lock:
+            event = self.active.get(request_id)
+            if event is not None:
+                event.set()
+        if self.image_work is not None:
+            if (discarded := self.image_work.discard(request_id)) is not None:
+                discarded()  # Fast cancelled response even if every worker is busy.
+
+    def stop(self) -> None:
+        self.closed.set()
+        self.preview_cache.close()
+        if self.image_work is not None:
+            self.image_work.close()
+        with self.active_lock:
+            for event in self.active.values():
+                event.set()
 
     def send(self, message: dict) -> None:
         if self.closed.is_set():
@@ -64,41 +93,67 @@ class Bridge:
             except OSError:
                 self.closed.set()
 
-    def execute(self, request: dict) -> None:
+    def execute(self, request: dict, cancel: threading.Event | None = None) -> None:
         request_id = request["id"]
+        token, trace, started = performance.begin(request.get("_queued_at"))
+        message = {"id": request_id}
         try:
-            result = self.dispatch(request)
+            if cancel is not None and cancel.is_set():
+                raise InterruptedError("操作已取消。")
+            message["result"] = self.dispatch(request, cancel)
+            if cancel is not None and cancel.is_set() and request["op"] not in ("download", "localScan"):
+                message.pop("result", None)
+                raise InterruptedError("操作已取消。")
+        except InterruptedError as error:
+            message.update(error=str(error), code="cancelled")
         except FileExistsError as error:
-            self.send({"id": request_id, "error": str(error), "code": "exists"})
+            message.update(error=str(error), code="exists")
         except PixivLoginRequired as error:
-            self.send({"id": request_id, "error": str(error), "code": "login_required"})
+            message.update(error=str(error), code="login_required")
         except PixivRankingRestricted as error:
-            self.send({"id": request_id, "error": str(error), "code": "ranking_restricted"})
+            message.update(error=str(error), code="ranking_restricted")
         except InvalidArtworkReference as error:
-            self.send({"id": request_id, "error": str(error), "code": "invalid_artwork"})
+            message.update(error=str(error), code="invalid_artwork")
         except (OSError, ValueError, RuntimeError, EOFError) as error:
-            self.send({"id": request_id, "error": str(error)})
+            message.update(error=str(error))
         except Exception:
             traceback.print_exc(file=sys.stderr)
-            self.send({"id": request_id, "error": "Pixure 桥接进程处理请求失败。"})
-        else:
-            self.send({"id": request_id, "result": result})
-
-    def dispatch(self, request: dict):
+            message.update(error="Pixure 桥接进程处理请求失败。")
+        finally:
+            if (timing := performance.finish(token, trace, started)) is not None:
+                message["timing"] = timing
+            if cancel is not None:
+                with self.active_lock:
+                    self.active.pop(request_id, None)
+        self.send(message)
+    def dispatch(self, request: dict, cancel: threading.Event | None = None):
         operation = request["op"]
+        cancel = self.closed if cancel is None else cancel
         if operation == "hello":
-            return {"version": 1, "downloadRoot": str(self.home / "pixiv")}
+            try:
+                edge_executable()
+                edge = True
+            except OSError:
+                edge = False
+            return {"version": 1, "downloadRoot": str(self.home / "pixiv"),
+                    "checks": {"edge": edge}}
+        if operation == "cacheStats":
+            return self.preview_cache.snapshot()
+        if operation == "cacheLimit":
+            return self.preview_cache.configure(request.get("bytes"))
+        if operation == "cacheClear":
+            return self.preview_cache.clear(request.get("category"))
         if operation == "localScan":
-            directory = Path(request["directory"])
-            if not directory.is_absolute() or not directory.is_dir():
-                raise ValueError("找不到所选图片文件夹。")
-            return [
-                {"path": str(item.path), "title": item.name, "width": item.width or 0,
-                 "height": item.height or 0, "revision": f"{item.mtime}:{item.size}"}
-                for item in scan_folder(directory, cancel=self.closed)
-            ]
+            def emit(items):
+                self.send({"id": request["id"], "batch": items})
+            return scan_local_batches(
+                Path(request["directory"]), cancel, emit, excluded=self.preview_cache.roots,
+            )
         if operation == "localPreview":
-            return self.local_preview(Path(request["path"]), request["maxEdge"])
+            return local_preview(
+                Path(request["path"]), request.get("maxEdge"), self.local_cache,
+                manager=self.preview_cache, cancel=cancel,
+            )
         if operation == "accountId":
             return self.gallery.account_id()
         if operation == "authStatus":
@@ -121,7 +176,14 @@ class Bridge:
             return {"items": [serialize(item) for item in items], "remaining": remaining}
         if operation == "searchTags":
             try:
-                return self.gallery.search_tags(request.get("word"))
+                if cancel.is_set():
+                    raise InterruptedError("联想已取消。")
+                result = self.gallery.search_tags(request.get("word"))
+                if cancel.is_set():
+                    raise InterruptedError("联想已取消。")
+                return result
+            except InterruptedError:
+                raise
             except (ValueError, KeyError, TypeError, OSError) as error:
                 raise OSError("无法获取 Pixiv 标签，稍后可重试。") from error
         if operation == "works":
@@ -138,7 +200,7 @@ class Bridge:
             if kind in ("search", "tag") and not query:
                 raise ValueError("请输入关键词或标签。")
             filters = PixivSearchFilters.from_wire(request.get("filters")) if kind == "search" else None
-            items, more = self.gallery.works(query, page, kind, filters=filters)
+            items, more = self.gallery.works(query, page, kind, filters=filters, cancel=cancel)
             return {"items": [serialize(item) for item in items], "more": more}
         if operation == "personal":
             kind, visibility = request.get("kind"), request.get("visibility")
@@ -177,7 +239,7 @@ class Bridge:
                 work = artwork_id(reference)
             except ValueError as error:
                 raise InvalidArtworkReference("请输入 Pixiv 作品链接或作品 ID。") from error
-            return serialize(self.gallery.artwork(work))
+            return serialize(self.gallery.artwork(work, cancel))
         if operation in ("pages", "detail"):
             item = PixivItem(
                 path=self.gallery.cache,
@@ -185,9 +247,9 @@ class Bridge:
                 title=request.get("title", ""),
                 author=request.get("author", ""),
             )
-            pages = [serialize(page) for page in self.gallery.pages(item)]
+            pages = [serialize(page) for page in self.gallery.pages(item, cancel)]
             if operation == "detail":
-                return {"work": serialize(self.gallery.artwork(item.work_id)), "pages": pages}
+                return {"work": serialize(self.gallery.artwork(item.work_id, cancel)), "pages": pages}
             return pages
         if operation == "image":
             url = _image_url(request.get("url"))
@@ -198,7 +260,7 @@ class Bridge:
                 image_url=url,
                 fallback_url=_image_url(request.get("fallback")),
             )
-            return str(self.gallery.image_path(item, refresh=request.get("refresh") is True))
+            return str(self.gallery.image_path(item, refresh=request.get("refresh") is True, cancel=cancel))
         if operation == "download":
             destination = Path(request.get("directory") or self.home / "pixiv").expanduser()
             if not destination.is_absolute():
@@ -213,52 +275,24 @@ class Bridge:
                            "folder": str(destination / work)})
 
             path = self.gallery.download(
-                work, destination, progress, self.closed, page_index=page_index,
+                work, destination, progress, cancel, page_index=page_index,
                 save_copy=request.get("saveCopy") is True,
             )
             return str(path)
         raise ValueError("未知的 Pixiv 桥接请求。")
 
-    def local_preview(self, path: Path, max_edge: int) -> str:
-        if not path.is_absolute() or max_edge not in (480, 1200, 2400):
-            raise ValueError("无效的本地预览请求。")
-        stat = path.stat()
-        identity = f"{path}|{stat.st_mtime_ns}|{stat.st_size}|{max_edge}"
-        cached = self.local_cache / f"{sha256(identity.encode('utf-8')).hexdigest()}.png"
-        if cached.is_file():
-            return str(cached)
-        self.local_cache.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=self.local_cache, delete=False) as output:
-            staged = Path(output.name)
-            try:
-                with Image.open(path) as original:
-                    original.draft("RGB", (max_edge, max_edge))
-                    image = ImageOps.exif_transpose(original)
-                    image.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
-                    if image.mode not in ("RGB", "RGBA"):
-                        image = image.convert("RGBA")
-                    image.save(output, "PNG")
-                output.close()
-                try:
-                    staged.replace(cached)
-                except PermissionError:
-                    if not cached.is_file():
-                        raise
-            finally:
-                output.close()
-                staged.unlink(missing_ok=True)
-        return str(cached)
-
-
 def main() -> None:
     sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8")
     bridge = Bridge()
+    bridge.image_work = ImageWork()
     with (
         ThreadPoolExecutor(max_workers=1) as session,
         ThreadPoolExecutor(max_workers=1) as downloads,
-        ThreadPoolExecutor(max_workers=4) as images,
+        ThreadPoolExecutor(max_workers=2) as local_images,
         ThreadPoolExecutor(max_workers=1) as local,
+        ThreadPoolExecutor(max_workers=1) as suggestions,
+        ThreadPoolExecutor(max_workers=1) as settings,
     ):
         try:
             for line in sys.stdin:
@@ -269,21 +303,35 @@ def main() -> None:
                     operation = request["op"]
                 except (ValueError, KeyError):
                     continue
-                if operation == "hello":
+                request["_queued_at"] = time.monotonic()
+                if operation == "cancel":
+                    bridge.cancel(request["id"])
+                elif operation == "promote":
+                    bridge.image_work.promote(request["id"])
+                elif operation == "hello":
                     bridge.execute(request)
                 else:
+                    cancellable = operation in (
+                        "download", "localScan", "localPreview", "image", "searchTags", "artwork", "detail", "works",
+                    )
+                    cancel = bridge.register(request["id"]) if cancellable else None
+                    full_local = operation == "localPreview" and request.get("maxEdge") is None
+                    if operation == "image" or full_local:
+                        bridge.image_work.add(
+                            request["id"], full_local or request.get("foreground") is True,
+                            lambda task=request, token=cancel: bridge.execute(task, token),
+                        )
+                        continue
                     worker = {
-                        "image": images, "localPreview": images, "localScan": local,
-                        "download": downloads, "searchTags": images,
+                        "localPreview": local_images, "localScan": local, "download": downloads,
+                        "searchTags": suggestions, "cacheStats": settings,
+                        "cacheLimit": settings, "cacheClear": settings,
                     }.get(operation, session)
-                    worker.submit(bridge.execute, request)
+                    worker.submit(bridge.execute, request, cancel)
         finally:
-            bridge.closed.set()
-            session.shutdown(wait=False, cancel_futures=True)
-            downloads.shutdown(wait=False, cancel_futures=True)
-            images.shutdown(wait=False, cancel_futures=True)
-            local.shutdown(wait=False, cancel_futures=True)
-
+            bridge.stop()
+            for worker in (session, downloads, local_images, local, suggestions, settings):
+                worker.shutdown(wait=False, cancel_futures=True)
 
 if __name__ == "__main__":
     main()

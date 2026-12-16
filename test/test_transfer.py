@@ -76,6 +76,7 @@ class TransferTest(unittest.TestCase):
         gallery.cache.mkdir(parents=True)
         url = self.page.url
         item = PixivItem(path=gallery._cache_path(url), image_url=url)
+        item.path.parent.mkdir(parents=True, exist_ok=True)
         item.path.write_bytes(b"bad")
         other = gallery._cache_path("other")
         other.write_bytes(b"keep")

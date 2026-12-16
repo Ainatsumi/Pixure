@@ -13,6 +13,8 @@ import 'package:pixure/src/search_preferences.dart';
 import 'package:pixure/src/download_queue.dart';
 import 'package:pixure/src/gallery_layouts.dart';
 import 'package:pixure/src/local_library.dart';
+import 'package:pixure/src/operation_cancellation.dart';
+import 'package:pixure/src/manga_reader.dart';
 import 'package:pixure/src/pixiv_history.dart';
 import 'package:pixure/src/pixiv_source.dart';
 
@@ -39,6 +41,9 @@ class _FixtureSource implements PixivSource, LocalLibrary {
   PixivPersonalBatch Function(PixivFeedKind, PixivVisibility, int, String?)?
   personalResponse;
   final artworkRequests = <String>[];
+  Completer<PixivWork>? lookup;
+  int availablePages = 3;
+  List<PixivWork>? detailPages;
   String? downloadedId;
   String? downloadedDirectory;
   final downloadPages = <int?>[];
@@ -55,10 +60,26 @@ class _FixtureSource implements PixivSource, LocalLibrary {
   final bookmarkWrites = <PixivVisibility?>[];
   var failBookmarkWrite = false;
 
+  Future<void> Function(
+    String directory,
+    void Function(List<LocalImage>) onBatch,
+    OperationCancellation cancellation,
+  )?
+  onScan;
+  final localPreviews = <(String, int?)>[];
+
   @override
-  Future<List<LocalImage>> scanFolder(String directory) async {
+  Future<void> scanFolder(
+    String directory, {
+    required void Function(List<LocalImage>) onBatch,
+    required OperationCancellation cancellation,
+  }) async {
     scanned.add(directory);
-    return [
+    if (onScan case final scan?) {
+      await scan(directory, onBatch, cancellation);
+      return;
+    }
+    onBatch([
       LocalImage(
         path: '$directory${Platform.pathSeparator}本地样例.png',
         title: '本地样例.png',
@@ -66,12 +87,18 @@ class _FixtureSource implements PixivSource, LocalLibrary {
         height: 192,
         revision: '1',
       ),
-    ];
+    ]);
   }
 
   @override
-  Future<String> localPreview(LocalImage image, int maxEdge) async =>
-      File('assets/pixure.png').absolute.path;
+  Future<String> localPreview(
+    LocalImage image,
+    int? maxEdge, {
+    OperationCancellation? cancellation,
+  }) async {
+    localPreviews.add((image.path, maxEdge));
+    return File('assets/pixure.png').absolute.path;
+  }
 
   @override
   void close() {}
@@ -129,9 +156,21 @@ class _FixtureSource implements PixivSource, LocalLibrary {
     );
   }
 
+  final tagRequests = <String?>[];
+  Future<List<String>> Function(String)? tagResponse;
+
   @override
-  Future<List<String>> searchTags({String? word}) async =>
-      word == null ? ['热门测试'] : ['在线测试'];
+  Future<List<String>> searchTags({
+    String? word,
+    OperationCancellation? cancellation,
+  }) async {
+    tagRequests.add(word);
+    return word == null
+        ? ['热门测试']
+        : tagResponse == null
+        ? ['在线测试']
+        : await tagResponse!(word);
+  }
 
   @override
   Future<PixivBatch> works(
@@ -139,6 +178,7 @@ class _FixtureSource implements PixivSource, LocalLibrary {
     int page, {
     required PixivFeedKind kind,
     PixivSearchFilters filters = defaultPixivSearchFilters,
+    OperationCancellation? cancellation,
   }) async {
     requests.add((query, page));
     feedRequests.add((kind, query, page));
@@ -152,8 +192,12 @@ class _FixtureSource implements PixivSource, LocalLibrary {
   }
 
   @override
-  Future<PixivWork> artwork(String reference) async {
+  Future<PixivWork> artwork(
+    String reference, {
+    OperationCancellation? cancellation,
+  }) async {
     artworkRequests.add(reference);
+    if (lookup case final pending?) return pending.future;
     if (reference == work.id || reference == work.url) return work;
     throw const PixivException(
       '请输入 Pixiv 作品链接或作品 ID。',
@@ -176,7 +220,10 @@ class _FixtureSource implements PixivSource, LocalLibrary {
   }
 
   @override
-  Future<PixivArtwork> details(PixivWork value) async {
+  Future<PixivArtwork> details(
+    PixivWork value, {
+    OperationCancellation? cancellation,
+  }) async {
     pageRequests.add(value.id);
     if (pagesNeedLogin && loginState != PixivLoginStatus.signedIn) {
       throw const PixivException('Pixiv 要求登录。请登录后重试。', code: 'login_required');
@@ -185,7 +232,7 @@ class _FixtureSource implements PixivSource, LocalLibrary {
       work: restrictedDetail
           ? PixivWork.fromJson({...value.toHistoryJson(), 'restricted': true})
           : value,
-      pages: [value, value, value],
+      pages: detailPages ?? List.filled(availablePages, value),
     );
   }
 
@@ -217,7 +264,12 @@ class _FixtureSource implements PixivSource, LocalLibrary {
   Future<String> accountId() async => bookmarkValue.owner;
 
   @override
-  Future<String> image(PixivImageRef image, {bool refresh = false}) async {
+  Future<String> image(
+    PixivImageRef image, {
+    bool refresh = false,
+    bool foreground = false,
+    OperationCancellation? cancellation,
+  }) async {
     imageRequests.add(image.url);
     return File('assets/pixure.png').absolute.path;
   }
@@ -230,6 +282,7 @@ class _FixtureSource implements PixivSource, LocalLibrary {
     String? directory,
     int? pageIndex,
     bool saveCopy = false,
+    OperationCancellation? cancellation,
     required DownloadProgress onProgress,
   }) async {
     downloadedId = value.id;
@@ -243,7 +296,15 @@ class _FixtureSource implements PixivSource, LocalLibrary {
       total: total,
       folder: folder,
     ));
-    return attempt == null ? folder : await attempt.future;
+    if (attempt == null) return folder;
+    return await (cancellation == null
+        ? attempt.future
+        : Future.any([
+            attempt.future,
+            cancellation.whenCancelled.then<String>(
+              (_) => throw const PixivException('测试下载已取消', code: 'cancelled'),
+            ),
+          ]));
   }
 }
 
@@ -283,6 +344,510 @@ void main() {
     await t.pumpAndSettle();
   }
 
+  Future<void> submitArtwork(WidgetTester t, String reference) async {
+    await t.enterText(find.byType(TextField), reference);
+    await t.testTextInput.receiveAction(TextInputAction.done);
+    await t.pump();
+  }
+
+  testWidgets(
+    'Local suggestions show immediately before a slow online result',
+    (t) async {
+      final response = Completer<List<String>>();
+      final src = _FixtureSource()..tagResponse = (_) => response.future;
+      final prefs = SearchPreferences()
+        ..online = true
+        ..history.add('初音绘画')
+        ..blocked.add('隐藏候选');
+      await start(t, src, prefs: prefs);
+      final input = find.byType(TextField);
+      await t.enterText(input, '初音');
+      await t.pump();
+      expect(find.text('初音绘画').hitTestable(), findsOneWidget);
+      expect(find.text('初音ミク').hitTestable(), findsOneWidget);
+      expect(find.text('在线联想会将输入词发送到 Pixiv'), findsOneWidget);
+      expect(src.tagRequests, isEmpty);
+      await t.pump(const Duration(milliseconds: 350));
+      expect(src.tagRequests, ['初音']);
+      expect(find.text('初音ミク').hitTestable(), findsOneWidget);
+      response.complete(['初音ミク', '隐藏候选', '初音联想', '初音']);
+      await t.pumpAndSettle();
+      expect(find.text('初音ミク'), findsOneWidget);
+      expect(find.text('隐藏候选'), findsNothing);
+      expect(find.text('初音联想').hitTestable(), findsOneWidget);
+      expect(
+        t.getTopLeft(find.text('初音ミク')).dy,
+        lessThan(t.getTopLeft(find.text('初音联想')).dy),
+      );
+      await t.tap(find.text('初音联想'));
+      await t.pumpAndSettle();
+      expect(src.searchRequests.single.$1, '初音联想');
+    },
+  );
+
+  testWidgets('Suggestion revisions reject edited-back or disabled requests', (
+    t,
+  ) async {
+    final first = Completer<List<String>>();
+    final next = Completer<List<String>>();
+    final src = _FixtureSource();
+    final prefs = SearchPreferences()..online = true;
+    src.tagResponse = (_) =>
+        src.tagRequests.length == 1 ? first.future : next.future;
+    await start(t, src, prefs: prefs);
+    final input = find.byType(TextField);
+    await t.enterText(input, '初音');
+    await t.pump(const Duration(milliseconds: 350));
+    await t.enterText(input, '星空');
+    await t.enterText(input, '初音');
+    first.complete(['失效旧候选']);
+    await t.pump(const Duration(milliseconds: 350));
+    expect(src.tagRequests, ['初音', '初音']);
+    expect(find.text('失效旧候选'), findsNothing);
+    await t.tap(find.widgetWithText(SwitchListTile, 'Pixiv 在线联想'));
+    await t.pump();
+    next.complete(['关闭后的候选']);
+    await t.pumpAndSettle();
+    expect(prefs.online, isFalse);
+    expect(find.text('关闭后的候选'), findsNothing);
+    expect(find.text('初音ミク').hitTestable(), findsOneWidget);
+    await t.enterText(input, '风景');
+    await t.pump(const Duration(milliseconds: 500));
+    expect(src.tagRequests, ['初音', '初音']);
+    await t.testTextInput.receiveAction(TextInputAction.done);
+    await t.pumpAndSettle();
+    expect(src.searchRequests.single.$1, '风景');
+  });
+
+  testWidgets(
+    'Online suggestions opt in and ignore composition, IDs and URLs',
+    (t) async {
+      final src = _FixtureSource()..tagResponse = (_) async => ['远端候选'];
+      final prefs = SearchPreferences();
+      await start(t, src, prefs: prefs);
+      final input = find.byType(TextField);
+      await t.enterText(input, '初音');
+      await t.pump(const Duration(milliseconds: 500));
+      expect(src.tagRequests, isEmpty);
+      expect(find.text('初音ミク').hitTestable(), findsOneWidget);
+      await t.tap(find.widgetWithText(SwitchListTile, 'Pixiv 在线联想'));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 350));
+      expect(src.tagRequests, ['初音']);
+      await t.enterText(input, work.id);
+      await t.pump(const Duration(milliseconds: 500));
+      await t.enterText(input, work.url);
+      await t.pump(const Duration(milliseconds: 500));
+      t.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '测试',
+          selection: TextSelection.collapsed(offset: 2),
+          composing: TextRange(start: 0, end: 2),
+        ),
+      );
+      await t.pump(const Duration(milliseconds: 500));
+      expect(src.tagRequests, ['初音']);
+      t.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '测试',
+          selection: TextSelection.collapsed(offset: 2),
+        ),
+      );
+      await t.pump(const Duration(milliseconds: 350));
+      expect(src.tagRequests, ['初音', '测试']);
+    },
+  );
+
+  testWidgets('Cursor motion does not re-query and Enter respects selection', (
+    t,
+  ) async {
+    final online = Completer<List<String>>();
+    final src = _FixtureSource()..tagResponse = (_) => online.future;
+    final prefs = SearchPreferences()..online = true;
+    await start(t, src, prefs: prefs);
+    final input = find.byType(TextField);
+    await t.enterText(input, '初音');
+    await t.pump(const Duration(milliseconds: 350));
+    t.widget<TextField>(input).controller!.selection =
+        const TextSelection.collapsed(offset: 1);
+    await t.pump(const Duration(milliseconds: 500));
+    expect(src.tagRequests, ['初音']);
+    await t.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    online.complete(['初音远端']);
+    await t.pumpAndSettle();
+    await t.testTextInput.receiveAction(TextInputAction.done);
+    await t.pumpAndSettle();
+    expect(src.searchRequests.single.$1, '初音ミク');
+  });
+
+  testWidgets('Failed suggestions preserve local candidates', (t) async {
+    final src = _FixtureSource()
+      ..tagResponse = (_) async => throw const PixivException('联想失败');
+    final prefs = SearchPreferences()..online = true;
+    await start(t, src, prefs: prefs);
+    final input = find.byType(TextField);
+    await t.enterText(input, '初音');
+    await t.pump(const Duration(milliseconds: 350));
+    await t.pumpAndSettle();
+    expect(find.text('初音ミク').hitTestable(), findsOneWidget);
+    await t.testTextInput.receiveAction(TextInputAction.done);
+    await t.pumpAndSettle();
+    expect(src.searchRequests.single.$1, '初音');
+  });
+
+  for (final width in [420, 480, 540, 640, 820]) {
+    testWidgets('Narrow window ${width}px search, view, download and return', (
+      t,
+    ) async {
+      final src = _FixtureSource();
+      await start(t, src);
+      final input = find.byType(TextField);
+      for (final scale in [1.0, 1.25, 1.5, 2.0]) {
+        t.view.devicePixelRatio = scale;
+        t.view.physicalSize = Size(width * scale, 480 * scale);
+        await t.pumpAndSettle();
+        expect(t.getSize(input).width, greaterThanOrEqualTo(220));
+        final keyword = '窄窗 ${width}px $scale';
+        await t.enterText(input, keyword);
+        await t.testTextInput.receiveAction(TextInputAction.done);
+        await t.pumpAndSettle();
+        expect(src.searchRequests.last.$1, keyword);
+        final card = find.byKey(ValueKey('work-hit-${work.id}'));
+        await t.ensureVisible(card);
+        await t.tap(card.hitTestable());
+        await t.pump(kDoubleTapTimeout);
+        await t.pumpAndSettle();
+        await t.tap(find.text('打开大图').hitTestable());
+        await t.pumpAndSettle();
+        expect(find.byType(InteractiveViewer), findsOneWidget);
+        await t.tap(find.byTooltip('下一页').hitTestable());
+        await t.pumpAndSettle();
+        await t.tap(find.text('下载原图').hitTestable());
+        await t.pumpAndSettle();
+        await t.tap(find.textContaining('下载当前页 · 第').hitTestable());
+        await t.pumpAndSettle();
+        expect(src.downloadPages.last, isNotNull);
+        await t.tap(find.byTooltip('返回图库').hitTestable());
+        await t.pumpAndSettle();
+        expect(find.text('搜索 · $keyword'), findsOneWidget);
+      }
+      expect(src.downloadPages, hasLength(4));
+    });
+  }
+
+  testWidgets('Narrow window retains filter, login and save location actions', (
+    t,
+  ) async {
+    final src = _FixtureSource();
+    await start(t, src);
+    t.view.devicePixelRatio = 1.5;
+    t.view.physicalSize = const Size(630, 720);
+    await t.pumpAndSettle();
+
+    await t.tap(find.byTooltip('搜索筛选').hitTestable());
+    await t.pumpAndSettle();
+    expect(find.text('应用筛选').hitTestable(), findsOneWidget);
+    expect(t.takeException(), isNull);
+    await t.tap(find.text('取消').hitTestable());
+    await t.pumpAndSettle();
+
+    final controls = find.byTooltip('账号与原图保存位置');
+    await t.tap(controls);
+    await t.pumpAndSettle();
+    expect(find.text('在 Edge 登录').hitTestable(), findsOneWidget);
+    await t.tap(find.text('原图保存位置').hitTestable());
+    await t.pumpAndSettle();
+    expect(find.text('原图保存位置'), findsOneWidget);
+    final field = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byType(TextField),
+    );
+    expect(t.widget<TextField>(field).controller!.text, isNotEmpty);
+    await t.tap(find.text('取消'));
+    await t.pumpAndSettle();
+    expect(t.takeException(), isNull);
+  });
+
+  testWidgets(
+    'Narrow window resize preserves typing and the suggestion anchor',
+    (t) async {
+      final src = _FixtureSource();
+      await start(t, src);
+      final input = find.byType(TextField);
+      await t.enterText(input, '初音');
+      await t.pumpAndSettle();
+      for (final width in [420.0, 820.0, 1240.0]) {
+        t.view.physicalSize = Size(width * 1.5, 720);
+        t.view.devicePixelRatio = 1.5;
+        await t.pumpAndSettle();
+        final candidate = find.text('初音ミク').hitTestable();
+        expect(candidate, findsOneWidget);
+        expect(
+          t.getTopLeft(candidate).dy,
+          greaterThan(t.getBottomLeft(input).dy),
+        );
+        expect(t.getTopRight(candidate).dx, lessThan(width));
+        expect(t.widget<TextField>(input).controller!.text, '初音');
+        expect(t.widget<TextField>(input).focusNode!.hasFocus, isTrue);
+      }
+      expect(src.tagRequests, isEmpty);
+      await t.tap(find.text('初音ミク').hitTestable());
+      await t.pumpAndSettle();
+      expect(src.searchRequests.single.$1, '初音ミク');
+    },
+  );
+
+  testWidgets('Narrow window keeps both options for a download conflict', (
+    t,
+  ) async {
+    final src = _FixtureSource()..downloadAttempt = Completer<String>();
+    await start(t, src);
+    t.view.physicalSize = const Size(630, 720);
+    t.view.devicePixelRatio = 1.5;
+    await t.pumpAndSettle();
+    await t.enterText(find.byType(TextField), work.id);
+    await t.testTextInput.receiveAction(TextInputAction.done);
+    await t.pumpAndSettle();
+    await t.tap(find.text('下载原图').hitTestable());
+    await t.pumpAndSettle();
+    await t.tap(find.textContaining('下载当前页 · 第').hitTestable());
+    await t.pumpAndSettle();
+    src.downloadAttempt!.completeError(
+      const PixivException('源文件同名冲突', code: 'exists'),
+    );
+    await t.pumpAndSettle();
+    final actions = find.byTooltip('下载操作').hitTestable();
+    await t.tap(actions);
+    await t.pumpAndSettle();
+    expect(find.text('另存副本').hitTestable(), findsOneWidget);
+    expect(find.text('重新核验').hitTestable(), findsOneWidget);
+    expect(find.text('下载队列 · 1').hitTestable(), findsOneWidget);
+    src.downloadAttempt = null;
+    await t.tap(find.text('重新核验').hitTestable());
+    await t.pumpAndSettle();
+    expect(src.downloadPages, [0, 0]);
+  });
+
+  test(
+    'Launch preferences retain only the explicitly saved default directory',
+    () async {
+      final scratch = await Directory.systemTemp.createTemp('pixure-layout-');
+      addTearDown(() => scratch.delete(recursive: true));
+      final path = File('${scratch.path}/layouts.json');
+      final layouts = await GalleryLayouts.load(storage: path);
+      expect(layouts.downloadDirectory, isNull);
+      await layouts.setDownloadDirectory(scratch.path);
+      await layouts.change(GalleryOption.manualPaging);
+      final loaded = await GalleryLayouts.load(storage: path);
+      expect(loaded.downloadDirectory, scratch.path);
+      expect(loaded.enabled(GalleryOption.manualPaging), isTrue);
+      await loaded.setDownloadDirectory(null);
+      expect(
+        (await GalleryLayouts.load(storage: path)).downloadDirectory,
+        isNull,
+      );
+    },
+  );
+
+  test('Download overlap, stop and destination changes do not affect unrelated tasks', () async {
+    final source = _FixtureSource()..downloadAttempt = Completer<String>();
+    final queue = DownloadQueue(source);
+    addTearDown(queue.dispose);
+    final common = Directory('queue-default').absolute.path;
+    final other = Directory('queue-other').absolute.path;
+    queue.systemDirectory = common;
+    expect(queue.add(work, null, 0), isTrue);
+    expect(queue.add(work, common, null), isFalse);
+    expect(queue.add(work, other, null), isTrue);
+    await Future<void>.delayed(Duration.zero);
+    final first = queue.tasks[0];
+    final second = queue.tasks[1];
+    expect(queue.current, first);
+    queue.pause(second);
+    expect(second.state, DownloadState.paused);
+    queue.pause(first);
+    expect(first.state, DownloadState.pausing);
+    await Future<void>.delayed(Duration.zero);
+    expect(first.state, DownloadState.paused);
+    expect(queue.current, isNull);
+    expect(queue.relocate(first, other), isFalse);
+    queue.cancel(second);
+    expect(queue.tasks, [first]);
+    expect(queue.relocate(first, other), isTrue);
+    queue.retry(first);
+    await Future<void>.delayed(Duration.zero);
+    expect(source.downloadedDirectory, other);
+    expect(source.downloadPages, [0, 0]);
+    queue.cancel(first);
+    expect(first.state, DownloadState.cancelling);
+    await Future<void>.delayed(Duration.zero);
+    expect(queue.tasks, isEmpty);
+    expect(queue.current, isNull);
+  });
+
+  testWidgets(
+    'Download folder picker separates a remembered and temporary directory',
+    (t) async {
+      final src = _FixtureSource();
+      final layouts = GalleryLayouts();
+      final channel = const MethodChannel('pixure/desktop');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      var selected = Directory('remembered').absolute.path;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        expect(call.method, 'pickDownloadFolder');
+        return selected;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      t.view.physicalSize = const Size(1240, 750);
+      t.view.devicePixelRatio = 1;
+      addTearDown(t.view.resetPhysicalSize);
+      addTearDown(t.view.resetDevicePixelRatio);
+      await t.pumpWidget(
+        PixureApp(source: src, localLibrary: src, layouts: layouts),
+      );
+      await t.pumpAndSettle();
+      Future<void> click(Finder finder) async {
+        await t.tap(finder.hitTestable().first);
+        await t.pumpAndSettle();
+      }
+
+      await click(find.byTooltip('原图保存位置'));
+      await click(find.byTooltip('选择保存文件夹'));
+      await click(find.text('设为默认保存位置'));
+      await click(find.text('保存'));
+      final remembered = selected;
+      expect(layouts.downloadDirectory, remembered);
+      selected = Directory('temporary').absolute.path;
+      await click(find.byTooltip('原图保存位置'));
+      await click(find.byTooltip('选择保存文件夹'));
+      await click(find.text('保存'));
+      expect(layouts.downloadDirectory, remembered);
+      await submitArtwork(t, work.id);
+      await t.pumpAndSettle();
+      await click(find.text('下载原图'));
+      await click(find.text('下载当前页 · 第 1 页'));
+      expect(src.downloadedDirectory, selected);
+    },
+  );
+
+  testWidgets(
+    'Local scans stream batches, cancel stale work and retain failed-rescan results',
+    (t) async {
+      final src = _FixtureSource();
+      final picker = const MethodChannel('pixure/desktop');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final a = Directory('round-a').absolute.path;
+      final b = Directory('round-b').absolute.path;
+      var selected = a;
+      messenger.setMockMethodCallHandler(picker, (call) async => selected);
+      addTearDown(() => messenger.setMockMethodCallHandler(picker, null));
+
+      final batches = <void Function(List<LocalImage>)>[];
+      final stops = <OperationCancellation>[];
+      final ends = <Completer<void>>[];
+      src.onScan = (directory, onBatch, cancellation) {
+        batches.add(onBatch);
+        stops.add(cancellation);
+        final end = Completer<void>();
+        ends.add(end);
+        return end.future;
+      };
+      LocalImage entry(String folder, String name) => LocalImage(
+        path: '$folder${Platform.pathSeparator}$name',
+        title: name,
+        width: 800,
+        height: 400,
+        revision: '1',
+      );
+      Future<void> click(Finder item) async {
+        await t.tap(item.hitTestable().first);
+        await t.pump();
+      }
+
+      await start(t, src);
+      await click(find.byTooltip('本地图库'));
+      await click(find.text('打开文件夹'));
+      batches[0]([entry(a, 'a-first.png')]);
+      await t.pump();
+      expect(find.text('a-first.png'), findsOneWidget);
+      expect(find.text('扫描中 · 已读取 1 张'), findsOneWidget);
+
+      selected = b;
+      await click(find.text('打开文件夹'));
+      expect(stops[0].cancelled, isTrue);
+      batches[0]([entry(a, 'a-stale.png')]);
+      ends[0].complete();
+      batches[1]([entry(b, 'b-first.png')]);
+      await t.pump();
+      expect(find.text('a-stale.png'), findsNothing);
+      expect(find.text('a-first.png'), findsNothing);
+      expect(find.text('b-first.png'), findsOneWidget);
+      ends[1].complete();
+      await t.pumpAndSettle();
+
+      await click(find.byTooltip('刷新'));
+      batches[2]([entry(b, 'b-incomplete.png')]);
+      await t.pump();
+      expect(find.text('b-first.png'), findsOneWidget);
+      expect(find.text('b-incomplete.png'), findsNothing);
+      ends[2].completeError(const PixivException('模拟读取失败'));
+      await t.pumpAndSettle();
+      expect(find.textContaining('重扫失败，已保留上次结果'), findsOneWidget);
+      expect(find.text('b-first.png'), findsOneWidget);
+
+      await click(find.byTooltip('刷新'));
+      await click(find.text('取消扫描'));
+      expect(stops[3].cancelled, isTrue);
+      ends[3].complete();
+      await t.pumpAndSettle();
+      expect(find.text('已取消重扫，保留上次结果'), findsOneWidget);
+      expect(find.text('b-first.png'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Local image reports static GIF and loads full pixels on demand',
+    (t) async {
+      final src = _FixtureSource();
+      final channel = const MethodChannel('pixure/desktop');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final folder = Directory('local-raw').absolute.path;
+      final path = '$folder${Platform.pathSeparator}two-frames.gif';
+      messenger.setMockMethodCallHandler(channel, (_) async => folder);
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      src.onScan = (_, batch, _) async => batch([
+        LocalImage(
+          path: path,
+          title: 'two-frames.gif',
+          width: 2600,
+          height: 1400,
+          revision: '1',
+          staticPreview: true,
+        ),
+      ]);
+      await start(t, src);
+      await t.tap(find.byTooltip('本地图库').hitTestable());
+      await t.pumpAndSettle();
+      await t.tap(find.text('打开文件夹').hitTestable().first);
+      await t.pumpAndSettle();
+      expect(find.text('静态预览'), findsOneWidget);
+      await t.tap(find.byKey(ValueKey('work-hit-$path')).hitTestable());
+      await t.pump(kDoubleTapTimeout);
+      await t.pumpAndSettle();
+      await t.tap(find.text('打开大图').hitTestable());
+      await t.pumpAndSettle();
+      expect(find.text('2600 × 1400 px · 静态预览'), findsOneWidget);
+      expect(src.localPreviews, isNot(contains((path, null))));
+      await t.sendKeyEvent(LogicalKeyboardKey.digit1);
+      await t.pumpAndSettle();
+      expect(src.localPreviews, contains((path, null)));
+      expect(find.text('原始像素 1:1'), findsOneWidget);
+    },
+  );
+
   testWidgets('cache decode refreshes once and manual retry stays available', (
     t,
   ) async {
@@ -294,8 +859,8 @@ void main() {
           body: GalleryImage(
             picture: (
               key: 'one',
-              load: () async => path,
-              refresh: () async {
+              load: (_, _) async => path,
+              refresh: (_, _) async {
                 refreshes++;
                 return path;
               },
@@ -332,6 +897,130 @@ void main() {
     await t.pumpAndSettle();
     expect(src.pageRequests, [work.id]);
     expect(history.entries, isEmpty);
+  });
+
+  testWidgets('Unsubmitted edits invalidate a direct lookup even if undone', (
+    t,
+  ) async {
+    final src = _FixtureSource()..lookup = Completer<PixivWork>();
+    await start(t, src);
+    final field = find.byType(TextField);
+    await submitArtwork(t, work.id);
+    expect(t.widget<TextField>(field).decoration!.suffixIcon, isNotNull);
+    await t.enterText(field, '猫');
+    await t.pump();
+    expect(t.widget<TextField>(field).decoration!.suffixIcon, isNull);
+    await t.enterText(field, work.id);
+    src.lookup!.complete(work);
+    await t.pumpAndSettle();
+    expect(src.pageRequests, isEmpty);
+    expect(t.widget<TextField>(field).controller!.text, work.id);
+  });
+
+  testWidgets('Stale login errors leave new input and account alone', (
+    t,
+  ) async {
+    final src = _FixtureSource()
+      ..loginState = PixivLoginStatus.signedIn
+      ..lookup = Completer<PixivWork>();
+    await start(t, src);
+    await submitArtwork(t, work.url);
+    await t.enterText(find.byType(TextField), '猫');
+    src.lookup!.completeError(
+      const PixivException('旧请求过期', code: 'login_required'),
+    );
+    await t.pumpAndSettle();
+    expect(find.text('旧请求过期'), findsNothing);
+    expect(find.text('已登录 Pixiv'), findsOneWidget);
+    expect(find.text('猫'), findsOneWidget);
+    expect(src.pageRequests, isEmpty);
+  });
+
+  testWidgets('Only the newest direct lookup can open a viewer', (t) async {
+    final first = Completer<PixivWork>();
+    final src = _FixtureSource()..lookup = first;
+    await start(t, src);
+    await submitArtwork(t, work.id);
+    src.lookup = Completer<PixivWork>();
+    await submitArtwork(t, work.url);
+    first.complete(work);
+    await t.pump();
+    expect(src.pageRequests, isEmpty);
+    expect(
+      t.widget<TextField>(find.byType(TextField)).decoration!.suffixIcon,
+      isNotNull,
+    );
+    src.lookup!.complete(work);
+    await t.pumpAndSettle();
+    expect(src.pageRequests, [work.id]);
+    expect(find.text('1 / 3'), findsOneWidget);
+  });
+
+  testWidgets('Retry cannot revive a lookup after editing the field', (
+    t,
+  ) async {
+    final src = _FixtureSource()..lookup = Completer<PixivWork>();
+    await start(t, src);
+    await submitArtwork(t, work.id);
+    src.lookup!.completeError(const PixivException('连接失败'));
+    await t.pumpAndSettle();
+    await t.enterText(find.byType(TextField), '猫');
+    await t.tap(find.text('重试').hitTestable());
+    await t.pumpAndSettle();
+    expect(src.artworkRequests, [work.id]);
+    expect(find.text('猫'), findsOneWidget);
+  });
+
+  testWidgets('A temporarily shorter page list cannot reset reading progress', (
+    t,
+  ) async {
+    final src = _FixtureSource()..availablePages = 2;
+    final history = PixivHistory();
+    await history.record(work, 2);
+    await start(t, src, history: history);
+    await submitArtwork(t, work.id);
+    await t.pumpAndSettle();
+    expect(find.text('2 / 2'), findsOneWidget);
+    expect(history.lastPage(work.id), 2);
+    await t.tap(find.byTooltip('返回图库'));
+    await t.pumpAndSettle();
+    src.availablePages = 3;
+    await submitArtwork(t, work.url);
+    await t.pumpAndSettle();
+    expect(find.text('3 / 3'), findsOneWidget);
+    await t.tap(find.byTooltip('上一页'));
+    await t.pumpAndSettle();
+    expect(history.lastPage(work.id), 1);
+  });
+
+  testWidgets(
+    'A restricted detail neither reads nor updates existing progress',
+    (t) async {
+      final src = _FixtureSource()..restrictedDetail = true;
+      final history = PixivHistory();
+      await history.record(work, 2);
+      await start(t, src, history: history);
+      await submitArtwork(t, work.id);
+      await t.pumpAndSettle();
+      expect(find.text('1 / 3'), findsOneWidget);
+      await t.tap(find.byTooltip('下一页'));
+      await t.pumpAndSettle();
+      expect(find.text('2 / 3'), findsOneWidget);
+      expect(history.lastPage(work.id), 2);
+    },
+  );
+
+  testWidgets('An unedited failed lookup can still be retried', (t) async {
+    final src = _FixtureSource()..lookup = Completer<PixivWork>();
+    await start(t, src);
+    await submitArtwork(t, work.id);
+    src.lookup!.completeError(const PixivException('连接失败'));
+    await t.pumpAndSettle();
+    src.lookup = null;
+    await t.tap(find.text('重试').hitTestable());
+    await t.pumpAndSettle();
+    expect(src.artworkRequests, [work.id, work.id]);
+    expect(find.text('1 / 3'), findsOneWidget);
   });
 
   testWidgets('clear hidden visits', (t) async {
@@ -451,6 +1140,235 @@ void main() {
     expect(src.downloadPages, [0, 0, 1]);
     queue.dispose();
   });
+  PixivWork testPage(int number, int width, int height) => PixivWork.fromJson({
+    ...work.toHistoryJson(),
+    'width': width,
+    'height': height,
+    'cover': {'url': 'preview-$number', 'fallback': ''},
+    'original': 'original-$number',
+  });
+
+  testWidgets('Immersive mode keeps the same artwork and zoomed center', (
+    t,
+  ) async {
+    final src = _FixtureSource();
+    final history = PixivHistory();
+    await start(t, src, history: history);
+    t.view.physicalSize = const Size(1230, 720);
+    t.view.devicePixelRatio = 1.5;
+    await t.pumpAndSettle();
+    await submitArtwork(t, work.id);
+    await t.pumpAndSettle();
+    expect(find.text('相似作品'), findsNothing);
+    await t.tap(find.byTooltip('展开作品信息'));
+    await t.pumpAndSettle();
+    expect(find.text('相似作品'), findsOneWidget);
+    await t.tap(find.byTooltip('收起作品信息'));
+    await t.pumpAndSettle();
+    await t.tap(find.byTooltip('下一页'));
+    await t.pumpAndSettle();
+    expect(find.text('2 / 3'), findsOneWidget);
+
+    final image = find.byType(InteractiveViewer);
+    final widgetState = t.state(image);
+    final zoom = t.widget<InteractiveViewer>(image).transformationController!;
+    final bounds = t.getSize(image);
+    const pixels = Size(500, 650);
+    void setCenter() {
+      final center = bounds.center(Offset.zero);
+      zoom.value = Matrix4.identity()
+        ..translateByDouble(-center.dx + 35, -center.dy - 20, 0, 1)
+        ..scaleByDouble(2, 2, 2, 1);
+    }
+
+    Offset relativeCenter() {
+      final viewport = t.getSize(image);
+      final center = viewport.center(Offset.zero);
+      final shift = zoom.toScene(center) - center;
+      final fit = applyBoxFit(BoxFit.contain, pixels, viewport).destination;
+      return Offset(shift.dx / fit.width, shift.dy / fit.height);
+    }
+
+    setCenter();
+    await t.pumpAndSettle();
+    final anchor = relativeCenter();
+    await t.tap(find.byTooltip('沉浸看图 (F)'));
+    await t.pumpAndSettle();
+    expect(t.state(image), same(widgetState));
+    expect(t.getSize(image).height, greaterThan(bounds.height + 120));
+    expect(find.byTooltip('跳到第 2 页'), findsNothing);
+    expect(find.byTooltip('返回图库'), findsNothing);
+    expect(find.byTooltip('退出沉浸 (F / Esc)'), findsOneWidget);
+    expect(relativeCenter().dx, closeTo(anchor.dx, .001));
+    expect(relativeCenter().dy, closeTo(anchor.dy, .001));
+    expect(history.lastPage(work.id), 1);
+
+    await t.sendKeyEvent(LogicalKeyboardKey.escape);
+    await t.pumpAndSettle();
+    expect(find.text('2 / 3'), findsOneWidget);
+    expect(relativeCenter().dx, closeTo(anchor.dx, .001));
+    expect(relativeCenter().dy, closeTo(anchor.dy, .001));
+    await t.sendKeyEvent(LogicalKeyboardKey.keyF);
+    await t.pumpAndSettle();
+    await t.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await t.pumpAndSettle();
+    await t.tap(find.byTooltip('退出沉浸 (F / Esc)'));
+    await t.pumpAndSettle();
+    expect(find.text('3 / 3'), findsOneWidget);
+    expect(history.lastPage(work.id), 2);
+  });
+
+  testWidgets(
+    'Continuous reading preserves its offset in an 820 × 480 window',
+    (t) async {
+      final src = _FixtureSource();
+      final history = PixivHistory();
+      await start(t, src, history: history);
+      t.view.physicalSize = const Size(820, 480);
+      await t.pumpAndSettle();
+      await submitArtwork(t, work.id);
+      await t.pumpAndSettle();
+      await t.tap(find.byTooltip('连续阅读 (M)'));
+      await t.pumpAndSettle();
+      await t.tap(find.byTooltip('跳到第 2 页'));
+      await t.pumpAndSettle();
+      final reader = find.byType(MangaReader);
+      ScrollPosition position() => t
+          .state<ScrollableState>(
+            find.descendant(of: reader, matching: find.byType(Scrollable)),
+          )
+          .position;
+      position().jumpTo(position().pixels + 130);
+      await t.pumpAndSettle();
+      final before = position().pixels;
+      final readingHeight = t.getSize(reader).height;
+      expect(find.text('2 / 3'), findsOneWidget);
+      await t.sendKeyEvent(LogicalKeyboardKey.keyF);
+      await t.pumpAndSettle();
+      expect(position().pixels, closeTo(before, .25));
+      expect(t.getSize(reader).height, greaterThan(readingHeight + 120));
+      expect(history.lastPage(work.id), 1);
+      await t.sendKeyEvent(LogicalKeyboardKey.keyF);
+      await t.pumpAndSettle();
+      expect(position().pixels, closeTo(before, .25));
+      expect(find.text('2 / 3'), findsOneWidget);
+    },
+  );
+
+  testWidgets('Page dimensions and native pixels distinguish the fit scale', (
+    t,
+  ) async {
+    final src = _FixtureSource()
+      ..detailPages = [
+        testPage(1, 240, 320),
+        testPage(2, 1400, 1000),
+        testPage(3, 820, 1130),
+      ];
+    await start(t, src);
+    t.view.physicalSize = const Size(1230, 720);
+    t.view.devicePixelRatio = 1.5;
+    await t.pumpAndSettle();
+    await submitArtwork(t, work.id);
+    await t.pumpAndSettle();
+    expect(find.text('240 × 320 px'), findsOneWidget);
+    expect(find.text('适应窗口'), findsOneWidget);
+    final image = find.byType(InteractiveViewer);
+    double renderedScale(Size pixels) =>
+        t
+            .widget<InteractiveViewer>(image)
+            .transformationController!
+            .value
+            .getMaxScaleOnAxis() *
+        applyBoxFit(
+          BoxFit.contain,
+          pixels,
+          t.getSize(image),
+        ).destination.width /
+        pixels.width *
+        t.view.devicePixelRatio;
+    await t.tap(find.byTooltip('原始像素 1:1 (1)'));
+    await t.pumpAndSettle();
+    expect(src.imageRequests, contains('original-1'));
+    expect(find.text('原始像素 1:1'), findsOneWidget);
+    expect(renderedScale(const Size(240, 320)), closeTo(1, .001));
+    await t.sendKeyEvent(LogicalKeyboardKey.keyF);
+    await t.pumpAndSettle();
+    expect(renderedScale(const Size(240, 320)), closeTo(1, .001));
+    await t.sendKeyEvent(LogicalKeyboardKey.escape);
+    await t.pumpAndSettle();
+    await t.tap(find.byTooltip('下一页'));
+    await t.pumpAndSettle();
+    expect(find.text('1400 × 1000 px'), findsOneWidget);
+    expect(find.text('240 × 320 px'), findsNothing);
+    await t.sendKeyEvent(LogicalKeyboardKey.digit1);
+    await t.pumpAndSettle();
+    expect(src.imageRequests, contains('original-2'));
+    expect(renderedScale(const Size(1400, 1000)), closeTo(1, .001));
+    await t.sendKeyEvent(LogicalKeyboardKey.digit0);
+    await t.pumpAndSettle();
+    expect(find.text('适应窗口'), findsOneWidget);
+    expect(renderedScale(const Size(1400, 1000)), isNot(closeTo(1, .001)));
+  });
+
+  testWidgets(
+    'Continuous download names the dominant page and freezes no stale target',
+    (t) async {
+      final src = _FixtureSource()
+        ..detailPages = [
+          testPage(1, 400, 520),
+          testPage(2, 800, 950),
+          testPage(3, 1200, 720),
+        ];
+      await start(t, src);
+      t.view.physicalSize = const Size(820, 480);
+      await t.pumpAndSettle();
+      await submitArtwork(t, work.id);
+      await t.pumpAndSettle();
+      await t.tap(find.byTooltip('连续阅读 (M)'));
+      await t.pumpAndSettle();
+      final reader = find.byType(MangaReader);
+      final scroll = t
+          .state<ScrollableState>(
+            find.descendant(of: reader, matching: find.byType(Scrollable)),
+          )
+          .position;
+      final width = t.getSize(reader).width - 32;
+      final firstToSecond = width * 520 / 400 + 8;
+      scroll.jumpTo(firstToSecond - 25);
+      await t.pumpAndSettle();
+      expect(find.text('2 / 3'), findsOneWidget);
+      expect(find.text('800 × 950 px'), findsOneWidget);
+      await t.tap(find.text('下载原图'));
+      await t.pumpAndSettle();
+      expect(find.text('下载当前页 · 第 2 页'), findsOneWidget);
+      scroll.jumpTo(firstToSecond + width * 950 / 800 + 8);
+      await t.pumpAndSettle();
+      expect(find.text('下载当前页 · 第 2 页'), findsNothing);
+      expect(find.text('3 / 3'), findsOneWidget);
+      expect(find.text('1200 × 720 px'), findsOneWidget);
+      await t.tap(find.text('下载原图'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('下载当前页 · 第 3 页'));
+      await t.pumpAndSettle();
+      expect(src.downloadPages, [2]);
+    },
+  );
+
+  testWidgets(
+    'A partially loaded multi-page work still offers page-specific download',
+    (t) async {
+      final src = _FixtureSource()..availablePages = 1;
+      await start(t, src);
+      await submitArtwork(t, work.id);
+      await t.pumpAndSettle();
+      await t.tap(find.text('下载原图'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('下载当前页 · 第 1 页'));
+      await t.pumpAndSettle();
+      expect(src.downloadPages, [0]);
+    },
+  );
+
   testWidgets(
     'Original, zoom reset and continuous reading preserve page and download target',
     (tester) async {
@@ -482,10 +1400,10 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.text('100%'), findsNothing);
+      expect(find.text('适应窗口'), findsNothing);
       await tester.sendKeyEvent(LogicalKeyboardKey.digit0);
       await tester.pumpAndSettle();
-      expect(find.text('100%'), findsOneWidget);
+      expect(find.text('适应窗口'), findsOneWidget);
       await click('下一页');
       await click('连续阅读 (M)');
       expect(find.text('2 / 3'), findsOneWidget);
@@ -494,14 +1412,14 @@ void main() {
       await tester.sendEventToBinding(
         PointerScrollEvent(
           position: tester.getCenter(find.byType(Scaffold).last),
-          scrollDelta: const Offset(0, -180),
+          scrollDelta: const Offset(0, -430),
         ),
       );
       await tester.pumpAndSettle();
       expect(find.text('2 / 3'), findsOneWidget);
       await tester.tap(find.text('下载原图'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('下载当前页'));
+      await tester.tap(find.textContaining('下载当前页 · 第'));
       await tester.pumpAndSettle();
       expect(source.downloadPages, [1]);
       await click('单页看图 (M)');
@@ -514,26 +1432,33 @@ void main() {
     final dir = await Directory.systemTemp.createTemp('pixure-search-');
     addTearDown(() => dir.delete(recursive: true));
     final file = File('${dir.path}/search.json');
-    final prefs = SearchPreferences(file)..online = false;
+    expect((await SearchPreferences.load(file: file)).online, isFalse);
+    await file.writeAsString('{"history":["猫"]}');
+    expect((await SearchPreferences.load(file: file)).online, isFalse);
+    final prefs = SearchPreferences(file)..online = true;
     prefs.blocked.add('示例标签');
     await prefs.record('猫');
     await prefs.record('花');
     await prefs.record('猫');
     final loaded = await SearchPreferences.load(file: file);
     expect(loaded.history, ['猫', '花']);
-    expect(loaded.online, isFalse);
+    expect(loaded.online, isTrue);
     expect(loaded.hidden(PixivWork.fromJson(work.toHistoryJson())), isTrue);
     loaded.history.clear();
+    loaded.online = false;
     await loaded.save();
-    expect((await SearchPreferences.load(file: file)).history, isEmpty);
+    final reset = await SearchPreferences.load(file: file);
+    expect(reset.history, isEmpty);
+    expect(reset.online, isFalse);
   });
 
   testWidgets('Discover tags, unblock a full hidden page and manage history', (
     tester,
   ) async {
     final source = _FixtureSource();
-    final prefs = SearchPreferences();
-    prefs.blocked.add('示例标签');
+    final prefs = SearchPreferences()
+      ..online = true
+      ..blocked.add('示例标签');
     await tester.pumpWidget(
       PixureApp(
         source: source,
@@ -715,18 +1640,23 @@ void main() {
       addTearDown(queue.dispose);
       expect(queue.add(work, dir.path, null), isTrue);
       expect(queue.add(work, dir.path, null), isFalse);
-      queue.add(work, dir.path, 1);
-      queue.add(work, dir.path, 2);
+      final separate = Directory('${dir.path}/separate').path;
+      expect(queue.add(work, dir.path, 1), isFalse);
+      expect(queue.add(work, separate, 1), isTrue);
+      expect(queue.add(work, separate, 2), isTrue);
       await queue.flushed;
       expect(source.downloadPages, [null]);
       final restored = await DownloadQueue.load(source, storage: file);
       expect(restored.tasks.map((t) => t.pageIndex), [null, 1, 2]);
       expect(
-        restored.tasks.every(
-          (t) => t.state == DownloadState.paused && t.directory == dir.path,
-        ),
+        restored.tasks.every((t) => t.state == DownloadState.paused),
         isTrue,
       );
+      expect(restored.tasks.map((t) => t.directory), [
+        dir.path,
+        separate,
+        separate,
+      ]);
       restored.dispose();
       final done = Completer<void>();
       queue.addListener(() {
@@ -1174,7 +2104,7 @@ void main() {
     },
   );
 
-  testWidgets('History reopens the last page in the shared gallery', (
+  testWidgets('Rank, search, URL, ID and history resume the same page', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(1240, 750);
@@ -1214,6 +2144,25 @@ void main() {
     expect(find.text('3 / 3'), findsOneWidget);
     expect(history.lastPage(work.id), 2);
     await click('返回图库');
+
+    await openWork();
+    expect(find.text('3 / 3'), findsOneWidget);
+    await click('返回图库');
+    await tester.enterText(find.byType(TextField), '风景');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    await openWork();
+    expect(find.text('3 / 3'), findsOneWidget);
+    await click('返回图库');
+    for (final reference in [work.url, work.id]) {
+      await submitArtwork(tester, reference);
+      await tester.pumpAndSettle();
+      expect(find.text('3 / 3'), findsOneWidget);
+      await click('返回图库');
+      expect(find.text('风景'), findsOneWidget);
+      expect(history.entries.single.page, 2);
+    }
+
     await click('最近浏览');
     expect(find.text('续看 3 / 3'), findsOneWidget);
     await openWork();
@@ -1235,7 +2184,7 @@ void main() {
       find.byKey(const ValueKey('work-hit-12345')).hitTestable(),
       findsOneWidget,
     );
-    expect(source.requests, [('', 1)]);
+    expect(source.requests, [('', 1), ('风景', 1)]);
   });
 
   testWidgets('Artwork bookmarks update cached scopes and support retry', (
@@ -1825,9 +2774,11 @@ void main() {
 
       for (final reference in [work.url, work.id]) {
         await submit(reference);
-        expect(find.text('1 / 3'), findsOneWidget);
-        await tester.tap(find.byTooltip('下一页'));
-        await tester.pumpAndSettle();
+        if (reference == work.url) {
+          expect(find.text('1 / 3'), findsOneWidget);
+          await tester.tap(find.byTooltip('下一页'));
+          await tester.pumpAndSettle();
+        }
         expect(find.text('2 / 3'), findsOneWidget);
         await tester.tap(find.byTooltip('返回图库'));
         await tester.pumpAndSettle();
@@ -2035,7 +2986,7 @@ void main() {
       expect(find.text('3 / 3'), findsOneWidget);
       await tester.tap(find.text('下载原图'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('下载当前页'));
+      await tester.tap(find.textContaining('下载当前页 · 第'));
       await tester.pumpAndSettle();
       expect(source.downloadPages, [2]);
       expect(find.textContaining('正在下载'), findsOneWidget);

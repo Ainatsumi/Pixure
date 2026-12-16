@@ -1,4 +1,5 @@
 import 'gallery_entry.dart';
+import 'operation_cancellation.dart';
 
 class LocalImage extends GalleryEntry {
   const LocalImage({
@@ -7,6 +8,8 @@ class LocalImage extends GalleryEntry {
     required this.width,
     required this.height,
     required this.revision,
+    this.staticPreview = false,
+    this.previewError,
   });
 
   factory LocalImage.fromJson(Map<String, dynamic> json) => LocalImage(
@@ -15,15 +18,23 @@ class LocalImage extends GalleryEntry {
     width: json['width'] as int,
     height: json['height'] as int,
     revision: json['revision'] as String,
+    staticPreview: json['staticPreview'] == true,
+    previewError: json['previewError'] as String?,
   );
 
   final String path;
   final String revision;
+  final bool staticPreview;
+  final String? previewError;
 
   @override
   String get id => path;
   @override
-  String get subtitle => '';
+  String get subtitle => previewError != null
+      ? '无法预览'
+      : staticPreview
+      ? '静态预览'
+      : '';
   @override
   final String title;
   @override
@@ -33,6 +44,16 @@ class LocalImage extends GalleryEntry {
 }
 
 abstract interface class LocalLibrary {
-  Future<List<LocalImage>> scanFolder(String path);
-  Future<String> localPreview(LocalImage image, int maxEdge);
+  Future<void> scanFolder(
+    String path, {
+    required void Function(List<LocalImage>) onBatch,
+    required OperationCancellation cancellation,
+  });
+
+  /// A null edge requests the full, orientation-corrected image.
+  Future<String> localPreview(
+    LocalImage image,
+    int? maxEdge, {
+    OperationCancellation? cancellation,
+  });
 }

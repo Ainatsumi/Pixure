@@ -3,6 +3,8 @@ import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 
 import 'gallery_entry.dart';
+import 'operation_cancellation.dart';
+import 'loading_performance.dart';
 import 'pixiv_source.dart';
 
 class GalleryImage extends StatefulWidget {
@@ -11,6 +13,7 @@ class GalleryImage extends StatefulWidget {
     required this.fit,
     this.decodeWidth,
     this.showErrors = false,
+    this.foreground = false,
     super.key,
   });
 
@@ -18,49 +21,77 @@ class GalleryImage extends StatefulWidget {
   final BoxFit fit;
   final int? decodeWidth;
   final bool showErrors;
+  final bool foreground;
 
   @override
   State<GalleryImage> createState() => _GalleryImageState();
 }
 
 class _GalleryImageState extends State<GalleryImage> {
+  late OperationCancellation _request;
+  late Stopwatch _elapsed;
   late Future<String> _path;
   bool _retried = false;
+  bool _settled = false;
+
+  void _begin({bool refresh = false}) {
+    final picture = widget.picture;
+    final previous = refresh ? _path : null;
+    final width = widget.decodeWidth;
+    final foreground = widget.foreground;
+    _settled = false;
+    final request = _request = OperationCancellation();
+    _elapsed = Stopwatch()..start();
+    _path =
+        () async {
+          if (previous == null || picture.refresh == null) {
+            return picture.load(request, foreground);
+          }
+          String path;
+          try {
+            path = await previous;
+          } catch (_) {
+            return picture.load(request, foreground);
+          }
+          final file = FileImage(File(path));
+          await ResizeImage.resizeIfNeeded(width, null, file).evict();
+          if (width != null) await file.evict();
+          return picture.refresh!(request, foreground);
+        }().whenComplete(() {
+          if (identical(_request, request)) _settled = true;
+        });
+  }
 
   void _reload() {
-    final picture = widget.picture;
-    final width = widget.decodeWidth;
-    final old = _path;
-    setState(() {
-      _path = () async {
-        if (picture.refresh == null) return picture.load();
-        String path;
-        try {
-          path = await old;
-        } catch (_) {
-          return picture.load();
-        }
-        final file = FileImage(File(path));
-        await ResizeImage.resizeIfNeeded(width, null, file).evict();
-        if (width != null) await file.evict();
-        return picture.refresh!();
-      }();
-    });
+    _request.cancel();
+    setState(() => _begin(refresh: true));
   }
 
   @override
   void initState() {
     super.initState();
-    _path = widget.picture.load();
+    _begin();
   }
 
   @override
   void didUpdateWidget(GalleryImage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.picture.key != widget.picture.key) {
+      _request.cancel();
       _retried = false;
-      _path = widget.picture.load();
+      _begin();
+    } else if (widget.foreground && !oldWidget.foreground && !_settled) {
+      // Join the same download at foreground priority before the old listener detaches.
+      final oldRequest = _request;
+      _begin();
+      oldRequest.cancel();
     }
+  }
+
+  @override
+  void dispose() {
+    _request.cancel();
+    super.dispose();
   }
 
   @override
@@ -78,6 +109,21 @@ class _GalleryImageState extends State<GalleryImage> {
             height: double.infinity,
             fit: widget.fit,
             cacheWidth: widget.decodeWidth,
+            frameBuilder: (context, child, frame, synchronous) {
+              if (frame != null && _elapsed.isRunning) {
+                _elapsed.stop();
+                final latency = _elapsed.elapsed;
+                final request = _request;
+                if (widget.foreground) {
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (mounted && identical(_request, request)) {
+                      LoadingPerformance.current.largeImage(latency);
+                    }
+                  });
+                }
+              }
+              return child;
+            },
             errorBuilder: (context, error, _) {
               if (!_retried && widget.picture.refresh != null) {
                 _retried = true;

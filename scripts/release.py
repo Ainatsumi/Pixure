@@ -1,0 +1,281 @@
+"""Build and verify a local, versioned Pixure Windows bundle; never publishes."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+PROJECT = Path(__file__).resolve().parent.parent
+IDENTITY = "Pixure.Windows.Bundle.v1"
+MANIFEST = "pixure-manifest.json"
+DOCS = {
+    "README.md": "README.md",
+    "CHANGELOG.md": "CHANGELOG.md",
+    "RELEASE.md": "RELEASE.md",
+    "requirements.txt": "requirements.txt",
+    "PixureSetup.ps1": "scripts/PixureSetup.ps1",
+}
+CORE = {
+    "pixure.exe", "flutter_windows.dll", "data/app.so", "data/icudtl.dat",
+    "data/flutter_assets/AssetManifest.bin", "data/python/pixiv_bridge.py",
+}
+CRT = {
+    "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "msvcp140_atomic_wait.dll",
+    "msvcp140_codecvt_ids.dll", "concrt140.dll", "vccorlib140.dll", "vcruntime140.dll",
+    "vcruntime140_1.dll", "vcruntime140_threads.dll",
+}
+RUNTIME_EXTENSIONS = {".exe", ".dll", ".pyd", ".py", ".zip", "._pth", ".pth",
+                      ".txt", ".md", ".rst", ".json", ".data", ".cfg", ".pem", ".pyi", ".typed", ".cat"}
+ASSET_EXTENSIONS = {".bin", ".json", ".png", ".jpg", ".jpeg", ".svg", ".gif", ".webp",
+                    ".otf", ".ttf", ".frag", ".z"}
+FORBIDDEN = re.compile(
+    r"(?:^|/)(?:__pycache__|pixiv-edge|edge-profile|profiles?|token[s]?|secrets?|"
+    r"credentials?|cookies?|login data|user data|state\.json|downloads?|thumbs|\.env)(?:/|$|\.)", re.I
+)
+VERSION = re.compile(r"\d+\.\d+\.\d+[A-Za-z0-9.+-]*\Z")
+PLAIN = re.compile(r"[A-Za-z0-9_.+/ -]+\Z")
+RESERVED = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", re.I)
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def checked_name(value: str) -> str:
+    if not PLAIN.fullmatch(value) or value.startswith("/") or "//" in value:
+        raise ValueError(f"unsafe archive path: {value!r}")
+    for part in value.split("/"):
+        if not part or part.startswith((".", " ")) or part.endswith((".", " ")) or RESERVED.match(part):
+            raise ValueError(f"unsafe archive member: {value!r}")
+    if FORBIDDEN.search(value):
+        raise ValueError(f"private/runtime-state paths are not package members: {value!r}")
+    return value
+
+
+def allowed_member(name: str) -> bool:
+    return (name in CORE | set(DOCS) | CRT or
+            (name.startswith("data/flutter_assets/") and PurePosixPath(name).suffix.lower() in ASSET_EXTENSIONS) or
+            (name.startswith("data/python/") and name.endswith(".py")) or
+            (name.startswith("runtime/python/") and
+             (PurePosixPath(name).suffix.lower() in RUNTIME_EXTENSIONS or
+              (".dist-info/" in name and PurePosixPath(name).name in {
+                  "METADATA", "RECORD", "WHEEL", "INSTALLER", "REQUESTED", "LICENSE",
+              }))))
+
+
+def is_link(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    )
+
+
+def check_file(path: Path) -> Path:
+    info = path.lstat()
+    if is_link(info) or not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"not a plain file: {path}")
+    return path
+
+
+def files_under(directory: Path):
+    info = directory.lstat()
+    if is_link(info) or not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"not a plain directory: {directory}")
+    for child in sorted(directory.iterdir()):
+        attrs = child.lstat()
+        if is_link(attrs):
+            raise ValueError(f"linked file not permitted in a bundle: {child}")
+        if stat.S_ISDIR(attrs.st_mode):
+            if child.name != "__pycache__":
+                yield from files_under(child)
+        elif stat.S_ISREG(attrs.st_mode) and child.suffix != ".pyc":
+            yield child
+
+
+def file_hash(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def declared_version() -> str:
+    match = re.search(r"^version:\s*([^\s]+)$", (PROJECT / "pubspec.yaml").read_text(encoding="utf-8"), re.M)
+    if not match or not VERSION.fullmatch(match[1]):
+        raise ValueError("Invalid version in pubspec.yaml")
+    return match[1]
+
+
+def native_windows_version(exe: Path) -> str:
+    env = dict(os.environ, PIXURE_VERSION_FILE=str(exe.absolute()))
+    shell = Path(os.environ.get("WINDIR", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    run = subprocess.run(
+        [str(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+         "[Diagnostics.FileVersionInfo]::GetVersionInfo($env:PIXURE_VERSION_FILE).ProductVersion"],
+        env=env, capture_output=True, text=True, timeout=12, check=True, creationflags=NO_WINDOW,
+    )
+    return run.stdout.strip()
+
+
+def gather(release: Path, project: Path, crt: Path | None, embedded: Path | None):
+    if is_link(release.lstat()) or is_link((release / "data").lstat()):
+        raise ValueError("release and data directories must not be linked")
+    sources = {name: check_file(release / name) for name in CORE}
+    for directory in ("data/python", "data/flutter_assets"):
+        for path in files_under(release / directory):
+            name = checked_name(path.relative_to(release).as_posix())
+            if not allowed_member(name):
+                raise ValueError(f"unrecognized app bundle file: {name}")
+            sources[name] = path
+    for name, relative in DOCS.items():
+        sources[name] = check_file(project / relative)
+    if crt is not None:
+        if is_link(crt.lstat()) or not crt.is_dir():
+            raise ValueError("select the plain official x64 Microsoft.VC143.CRT folder")
+        for name in sorted(CRT):
+            filename = crt / name
+            if filename.is_file():
+                sources[name] = check_file(filename)
+        if not {"msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"} <= sources.keys():
+            raise ValueError("the x64 C++ redistributable set is incomplete")
+    if embedded is not None:
+        check_file(embedded / "python.exe")
+        check_file(embedded / "LICENSE.txt")
+        if not list(embedded.glob("python*._pth")) or not list(embedded.glob("python*.zip")):
+            raise ValueError("supply an official Python embeddable distribution, not an installed Python tree")
+        probe = subprocess.run(
+            [str(embedded / "python.exe"), "-B", "-c", "import sys; assert sys.version_info >= (3,10); from PIL import Image; Image.new('RGB',(1,1)).tobytes()"],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=12, creationflags=NO_WINDOW,
+        )
+        if probe.returncode or not list(embedded.rglob("pillow-*.dist-info/licenses/LICENSE*")):
+            raise ValueError("the embeddable distribution needs working Pillow and Pillow license files")
+        for path in files_under(embedded):
+            name = checked_name("runtime/python/" + path.relative_to(embedded).as_posix())
+            if not allowed_member(name):
+                raise ValueError(f"unrecognized embedded Python runtime file: {name}")
+            sources[name] = path
+    if len({name.casefold() for name in sources}) != len(sources):
+        raise ValueError("case-insensitive filename collisions are not allowed")
+    return sources
+
+
+def write_archive(output: Path, version: str, sources: dict[str, Path]) -> None:
+    name = f"Pixure-{version}-windows-x64"
+    manifest = {"format": IDENTITY, "version": version,
+                "files": {key: file_hash(value) for key, value in sorted(sources.items())}}
+    output.parent.mkdir(exist_ok=True, parents=True)
+    with output.open("xb") as stream, zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
+        def add(relative, data):
+            info = zipfile.ZipInfo(name + "/" + relative, (1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = (stat.S_IFREG | 0o644) << 16
+            archive.writestr(info, data, compresslevel=6)
+        for relative, source in sorted(sources.items()):
+            add(relative, source.read_bytes())
+        add(MANIFEST, (json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
+
+
+def verify_archive(archive_path: Path, destination: Path) -> tuple[Path, str, int]:
+    with zipfile.ZipFile(archive_path) as archive:
+        entries = {}
+        root = None
+        for entry in archive.infolist():
+            archive_name = checked_name(entry.filename)
+            parent, sep, name = archive_name.partition("/")
+            if (not sep or (root is not None and root != parent) or entry.is_dir() or
+                entry.file_size > 192 * 1024 * 1024 or len(entries) > 12000 or
+                (stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG)) or
+                name.casefold() in entries or (name != MANIFEST and not allowed_member(name))):
+                raise ValueError(f"invalid or repeated bundle entry: {entry.filename}")
+            root = parent
+            entries[name.casefold()] = name
+        if not root or not CORE | set(DOCS) | {MANIFEST} <= set(entries.values()):
+            raise ValueError("essential entries missing from package")
+        if sum(entry.file_size for entry in archive.infolist()) > 640 * 1024 * 1024:
+            raise ValueError("unexpectedly large bundle")
+        manifest = json.loads(archive.read(f"{root}/{MANIFEST}"))
+        version = manifest.get("version")
+        expected = manifest.get("files")
+        if (manifest.get("format") != IDENTITY or not isinstance(version, str) or
+            not VERSION.fullmatch(version) or not isinstance(expected, dict) or
+            root != f"Pixure-{version}-windows-x64" or
+            set(expected) != set(entries.values()) - {MANIFEST}):
+            raise ValueError("manifest has wrong identity, version or file inventory")
+        if archive.testzip() is not None:
+            raise ValueError("ZIP checksum failure")
+        for name, digest in expected.items():
+            if (not isinstance(digest, str) or
+                hashlib.sha256(archive.read(f"{root}/{name}")).hexdigest() != digest):
+                raise ValueError(f"attachment hash mismatch: {name}")
+        destination.mkdir(parents=False)
+        archive.extractall(destination)
+    return destination / root, version, len(expected)
+
+
+def bridge_smoke(app: Path, python: Path) -> dict:
+    bundled = app / "runtime/python/python.exe"
+    interpreter = bundled if bundled.is_file() else python
+    with tempfile.TemporaryDirectory(prefix="pixure-release-home-", dir=app.parent) as check_home:
+        home = Path(check_home)
+        script = app / "data/python/pixiv_bridge.py"
+        result = subprocess.run(
+            [str(interpreter), "-X", "utf8", "-B", "-u", str(script)],
+            input='{"id":0,"op":"hello"}\n', encoding="utf-8",
+            capture_output=True, timeout=12, cwd=app,
+            env={**os.environ, "IMAGE_ORGANIZER_HOME": str(home)}, creationflags=NO_WINDOW,
+        )
+        if result.returncode or not result.stdout:
+            raise ValueError("packaged bridge did not start; verify Python and Pillow")
+        message = json.loads(result.stdout)
+        hello = message.get("result", {})
+        if message.get("id") != 0 or hello.get("version") != 1 or hello.get("downloadRoot") != str(home / "pixiv"):
+            raise ValueError("packaged bridge handshake disagrees with the release")
+        return {"protocol": hello["version"], "edge": hello.get("checks", {}).get("edge")}
+
+
+def main() -> None:
+    args = argparse.ArgumentParser(description=__doc__)
+    sub = args.add_subparsers(dest="command", required=True)
+    build = sub.add_parser("package")
+    build.add_argument("--release", type=Path, required=True)
+    build.add_argument("--output", type=Path, required=True)
+    build.add_argument("--version", default=declared_version())
+    build.add_argument("--vcrt", type=Path, help="optional, authorized official x64 Microsoft.VC143.CRT folder")
+    build.add_argument("--embedded-python", type=Path, help="optional, licensed app-local embeddable Python with Pillow")
+    verify = sub.add_parser("verify")
+    verify.add_argument("--archive", type=Path, required=True)
+    verify.add_argument("--extract-to", type=Path, required=True, help="a new directory")
+    verify.add_argument("--python", type=Path, default=Path(sys.executable))
+    parsed = args.parse_args()
+    if parsed.command == "package":
+        release = parsed.release.absolute()
+        if not VERSION.fullmatch(parsed.version) or native_windows_version(release / "pixure.exe") != parsed.version:
+            raise ValueError("exe version must match the expected release version")
+        output = parsed.output.absolute()
+        sources = gather(release, PROJECT, parsed.vcrt, parsed.embedded_python)
+        write_archive(output, parsed.version, sources)
+        checksum = file_hash(output)
+        hash_path = output.with_suffix(output.suffix + ".sha256")
+        with hash_path.open("x", encoding="utf-8", newline="\n") as proof:
+            proof.write(f"{checksum}  {output.name}\n")
+        print(json.dumps({"version": parsed.version, "zip": str(output), "sha256": checksum, "files": len(sources)}))
+    else:
+        archive_path = parsed.archive.absolute()
+        proof = archive_path.with_suffix(archive_path.suffix + ".sha256")
+        if not proof.is_file() or proof.read_text(encoding="utf-8").strip() != f"{file_hash(archive_path)}  {archive_path.name}":
+            raise ValueError("release zip digest does not match its detached checksum")
+        app, version, files = verify_archive(archive_path, parsed.extract_to.absolute())
+        if native_windows_version(app / "pixure.exe") != version:
+            raise ValueError("extracted Windows executable has wrong version")
+        verified = bridge_smoke(app, parsed.python.absolute())
+        print(json.dumps({"version": version, "files": files, "sha256": file_hash(archive_path),
+                          "extract": str(app), **verified}))
+
+
+if __name__ == "__main__":
+    main()

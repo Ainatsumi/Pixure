@@ -18,6 +18,8 @@ from PIL import Image
 
 from .edge_session import open_login, open_tab
 from .models import ImageItem
+from .preview_cache import PreviewCache
+from .performance import record, span, timed
 from .pixiv import (
     PixivLoginRequired, _ID, _NoRedirect, _PIXIV, _check_cancel, _read_artwork, artwork_id,
     _settings_login_status, download_work, is_login_page, login_automatically, read_login_status,
@@ -128,9 +130,10 @@ def _cover_url(url):
 
 
 class PixivGallery:
-    def __init__(self, home: Path):
+    def __init__(self, home: Path, preview_cache=None):
         self.profile = home / "pixiv-edge"
-        self.cache = home / "thumbs" / "pixiv"
+        self.preview_cache = preview_cache if preview_cache is not None else PreviewCache(home)
+        self.cache = self.preview_cache.path("pixiv", "")
         self._session = threading.Lock()
         self._metadata = {}
         self._author_ids = {}
@@ -157,24 +160,36 @@ class PixivGallery:
             return status
 
     @contextmanager
-    def _list_tab(self, landing="/ranking.php?mode=daily&content=illust"):
-        with self._session, open_tab(self.profile) as browser:
-            if browser.call("Page.navigate", url=f"{_PIXIV}{landing}").get("errorText"):
-                raise OSError("无法连接 Pixiv，请检查网络。")
-            for _ in range(56):
-                ready = browser.evaluate(
-                    "document.readyState !== 'loading' ? location.origin + location.pathname : ''"
-                )
-                if is_login_page(ready):
-                    raise PixivLoginRequired()
-                if isinstance(ready, str) and ready.startswith(f"{_PIXIV}/"):
-                    break
-                time.sleep(.25)
-            else:
-                raise OSError("Pixiv 页面未加载，请检查网络或登录状态。")
-            yield browser
+    def _list_tab(self, landing="/ranking.php?mode=daily&content=illust", *, cancel=None):
+        queued = time.monotonic()
+        with self._session:
+            record("queueMs", queued)
+            if cancel is not None and cancel.is_set():
+                raise InterruptedError("已取消列表加载。")
+            with open_tab(self.profile) as browser:
+                if cancel is not None and cancel.is_set():
+                    raise InterruptedError("已取消列表加载。")
+                with span("networkMs"):
+                    if browser.call("Page.navigate", url=f"{_PIXIV}{landing}").get("errorText"):
+                        raise OSError("无法连接 Pixiv，请检查网络。")
+                    for _ in range(56):
+                        ready = browser.evaluate(
+                            "document.readyState !== 'loading' ? location.origin + location.pathname : ''"
+                        )
+                        if is_login_page(ready):
+                            raise PixivLoginRequired()
+                        if isinstance(ready, str) and ready.startswith(f"{_PIXIV}/"):
+                            break
+                        if cancel is None:
+                            time.sleep(.25)
+                        elif cancel.wait(.25):
+                            raise InterruptedError("已取消列表加载。")
+                    else:
+                        raise OSError("Pixiv 页面未加载，请检查网络或登录状态。")
+                yield browser
 
     @staticmethod
+    @timed("networkMs")
     def _list_json(browser, path, *, bookmark_post=None, fresh=False, restricted_ranking=False):
         result = browser.evaluate(
             """(async (path, post, fresh) => {
@@ -228,11 +243,11 @@ class PixivGallery:
             raise OSError("无法读取 Pixiv 列表，请检查访问权限。")
         return result
 
-    def works(self, query: str, page: int, kind: str | None = None, *, filters: PixivSearchFilters | None = None):
+    def works(self, query: str, page: int, kind: str | None = None, *, filters: PixivSearchFilters | None = None, cancel=None):
         kind = kind or ("search" if query else "daily")
         restricted = kind in RANKING_MODES and kind.endswith("_r18")
         landing = "/bookmark.php" if restricted else "/ranking.php?mode=daily&content=illust"
-        with self._list_tab(landing) as browser:
+        with self._list_tab(landing, cancel=cancel) as browser:
             if kind == "author":
                 rows, more = self._author_works(browser, query, page)
             elif kind in {"search", "tag"}:
@@ -283,6 +298,7 @@ class PixivGallery:
         return self._list_items(rows[i] for i in batch if i in rows), remaining[size:]
 
     @staticmethod
+    @timed("networkMs")
     def search_tags(word=None):
         if word is None:
             path = "/ajax/search/suggestion?lang=zh"
@@ -568,56 +584,71 @@ class PixivGallery:
             ))
         return items
 
-    def _cache_path(self, url):
-        return self.cache / sha256(url.encode("utf-8")).hexdigest()
+    @staticmethod
+    def _cache_category(url):
+        return "original" if urlsplit(url).path.startswith("/img-original/") else "pixiv"
 
-    def image_path(self, item, *, refresh=False):
+    def _cache_path(self, url):
+        return self.preview_cache.path(self._cache_category(url), sha256(url.encode("utf-8")).hexdigest())
+
+    def image_path(self, item, *, refresh=False, cancel=None):
         if not isinstance(item, PixivItem):
             return item.path
-        if item.path != self._cache_path(item.image_url):
+        category = self._cache_category(item.image_url)
+        path = self._cache_path(item.image_url)
+        if item.path != path:
             raise ValueError("无效的预览缓存路径。")
-        if refresh:
-            item.path.unlink(missing_ok=True)
-        elif item.path.is_file():
-            return item.path
-        self.cache.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=self.cache, delete=False) as output:
-            staged = Path(output.name)
-            try:
+        with self.preview_cache.use(category, path.name):
+            _check_cancel(cancel)
+            if refresh:
+                path.unlink(missing_ok=True)
+            elif path.is_file():
+                return path
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+                staged = Path(output.name)
                 try:
-                    data = self._read_image(item.image_url)
-                except HTTPError as error:
-                    if error.code != 404 or not item.fallback_url:
-                        raise
-                    data = self._read_image(item.fallback_url)
-                output.write(data)
-                output.close()
-                with Image.open(staged) as image:
-                    image.verify()
-                with Image.open(staged) as image:
-                    image.load()
-                if not item.path.is_file():
                     try:
-                        staged.replace(item.path)
-                    except PermissionError:
-                        if not item.path.is_file():
+                        data = self._read_image(item.image_url, cancel)
+                    except HTTPError as error:
+                        if error.code != 404 or not item.fallback_url:
                             raise
-            finally:
-                output.close()
-                staged.unlink(missing_ok=True)
-        return item.path
-
+                        data = self._read_image(item.fallback_url, cancel)
+                    output.write(data)
+                    output.close()
+                    with Image.open(staged) as image:
+                        image.verify()
+                    with Image.open(staged) as image:
+                        image.load()
+                    _check_cancel(cancel)
+                    if not path.is_file():
+                        try:
+                            staged.replace(path)
+                        except PermissionError:
+                            if not path.is_file():
+                                raise
+                finally:
+                    output.close()
+                    staged.unlink(missing_ok=True)
+            return path
     @staticmethod
-    def _read_image(url):
+    @timed("networkMs")
+    def _read_image(url, cancel=None):
+        _check_cancel(cancel)
         request = Request(url, headers={"Referer": f"{_PIXIV}/", "Accept": "image/*"})
+        data = bytearray()
         with build_opener(_NoRedirect()).open(request, timeout=12) as response:
-            data = response.read(32 * 1024 * 1024 + 1)
-        if len(data) > 32 * 1024 * 1024:
-            raise OSError("Pixiv 预览图片过大。")
+            while chunk := response.read(256 * 1024):
+                _check_cancel(cancel)
+                data.extend(chunk)
+                if len(data) > 32 * 1024 * 1024:
+                    raise OSError("Pixiv 预览图片过大。")
+        _check_cancel(cancel)
         return data
 
     def _artwork(self, work, cancel=None):
+        queued = time.monotonic()
         with self._session:
+            record("queueMs", queued)
             _check_cancel(cancel)
             if work not in self._metadata:
                 self._metadata[work] = _read_artwork(self.profile, work, cancel)
@@ -625,8 +656,8 @@ class PixivGallery:
                     self._metadata.pop(next(iter(self._metadata)))
             return self._metadata[work]
 
-    def artwork(self, work):
-        artwork = self._artwork(work)
+    def artwork(self, work, cancel=None):
+        artwork = self._artwork(work, cancel)
         cover = artwork.pages[0]
         url = _image_url(cover.preview) or cover.url
         return PixivItem(
@@ -636,9 +667,9 @@ class PixivGallery:
             image_url=url, width=cover.width, height=cover.height,
         )
 
-    def pages(self, item):
+    def pages(self, item, cancel=None):
         work = artwork_id(item.work_id)
-        pages = self._artwork(work).pages
+        pages = self._artwork(work, cancel).pages
         items = []
         for index, page in enumerate(pages):
             url = _image_url(page.preview) or page.url

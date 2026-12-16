@@ -2,38 +2,82 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'bridge_runtime.dart';
 import 'local_library.dart';
+import 'loading_performance.dart';
+import 'operation_cancellation.dart';
+import 'preview_cache.dart';
 import 'pixiv_source.dart';
 
-class PythonPixiv implements PixivSource, LocalLibrary {
+class PythonPixiv
+    implements
+        PixivSource,
+        LocalLibrary,
+        PreviewCacheSource,
+        RuntimeDiagnosticsSource {
+  PythonPixiv({BridgeRuntime? runtime}) : _runtime = runtime ?? BridgeRuntime();
+
+  final BridgeRuntime _runtime;
+  RuntimeReport? _runtimeReport;
+  Process? _active;
   Future<Process>? _starting;
   final _pending = <int, _Pending>{};
-  final _images = <PixivImageRef, Future<String>>{};
+  final _images = <(PixivImageRef, bool), _ImageFlight>{};
   var _lastId = 0;
   var _closed = false;
 
   @override
-  Future<List<LocalImage>> scanFolder(String path) async {
-    final result = await _request(
+  Future<void> scanFolder(
+    String path, {
+    required void Function(List<LocalImage>) onBatch,
+    required OperationCancellation cancellation,
+  }) async {
+    await _request(
       'localScan',
       arguments: {'directory': path},
       timeout: null,
-    ) as List;
-    return result.cast<Json>().map(LocalImage.fromJson).toList();
+      cancellation: cancellation,
+      onBatch: (items) =>
+          onBatch(items.cast<Json>().map(LocalImage.fromJson).toList()),
+    );
   }
 
   @override
-  Future<String> localPreview(LocalImage image, int maxEdge) async {
+  Future<String> localPreview(
+    LocalImage image,
+    int? maxEdge, {
+    OperationCancellation? cancellation,
+  }) async {
     return await _request(
       'localPreview',
       arguments: {'path': image.path, 'maxEdge': maxEdge},
+      cancellation: cancellation,
     ) as String;
+  }
+
+  @override
+  Future<PreviewCacheState> previewCache({String? clear, int? limit}) async {
+    final result = await _request(
+      clear != null
+          ? 'cacheClear'
+          : limit != null
+          ? 'cacheLimit'
+          : 'cacheStats',
+      arguments: {'category': ?clear, 'bytes': ?limit},
+    ) as Json;
+
+    return (
+      bytes: (result['bytes'] as Map).cast<String, int>(),
+      limit: result['limit'] as int,
+      count: result['count'] as int,
+      skipped: result['skipped'] as int? ?? 0,
+    );
   }
 
   @override
   Future<String> downloadRoot() async {
     final hello = await _request('hello') as Json;
-    if (hello['version'] != 1) {
+    if (hello['version'] != BridgeRuntime.version) {
       throw const PixivException('Pixure 与 Python 桥接版本不匹配。');
     }
     return hello['downloadRoot'] as String;
@@ -90,11 +134,15 @@ class PythonPixiv implements PixivSource, LocalLibrary {
   }
 
   @override
-  Future<List<String>> searchTags({String? word}) async {
+  Future<List<String>> searchTags({
+    String? word,
+    OperationCancellation? cancellation,
+  }) async {
     final result = await _request(
       'searchTags',
       arguments: {'word': ?word},
       timeout: const Duration(seconds: 16),
+      cancellation: cancellation,
     );
     return (result as List).cast<String>();
   }
@@ -105,9 +153,11 @@ class PythonPixiv implements PixivSource, LocalLibrary {
     int page, {
     required PixivFeedKind kind,
     PixivSearchFilters filters = defaultPixivSearchFilters,
+    OperationCancellation? cancellation,
   }) async {
     final result = await _request(
       'works',
+      cancellation: cancellation,
       arguments: {
         'query': query,
         'page': page,
@@ -135,9 +185,15 @@ class PythonPixiv implements PixivSource, LocalLibrary {
   }
 
   @override
-  Future<PixivWork> artwork(String reference) async {
-    final result =
-        await _request('artwork', arguments: {'reference': reference}) as Json;
+  Future<PixivWork> artwork(
+    String reference, {
+    OperationCancellation? cancellation,
+  }) async {
+    final result = await _request(
+      'artwork',
+      arguments: {'reference': reference},
+      cancellation: cancellation,
+    ) as Json;
     return PixivWork.fromJson(result);
   }
 
@@ -169,10 +225,14 @@ class PythonPixiv implements PixivSource, LocalLibrary {
   }
 
   @override
-  Future<PixivArtwork> details(PixivWork work) async {
+  Future<PixivArtwork> details(
+    PixivWork work, {
+    OperationCancellation? cancellation,
+  }) async {
     final result = await _request(
       'detail',
       arguments: {'work': work.id, 'title': work.title, 'author': work.author},
+      cancellation: cancellation,
     ) as Json;
     return (
       work: PixivWork.fromJson(result['work'] as Json),
@@ -218,36 +278,46 @@ class PythonPixiv implements PixivSource, LocalLibrary {
   Future<String> accountId() async => await _request('accountId') as String;
 
   @override
-  Future<String> image(PixivImageRef image, {bool refresh = false}) {
-    if (refresh) _images.removeWhere((key, _) => key.url == image.url);
-    final prior = _images.remove(image);
-    if (prior != null) {
-      _images[image] = prior;
-      return prior;
+  Future<String> image(
+    PixivImageRef image, {
+    bool refresh = false,
+    bool foreground = false,
+    OperationCancellation? cancellation,
+  }) {
+    if (cancellation?.cancelled == true) {
+      return Future.error(_imageCancelled);
     }
-    if (_images.length >= 1000) {
-      _images.remove(_images.keys.first);
+    final key = (image, refresh);
+    if (_images[key] case final shared?) {
+      return shared.listen(cancellation, foreground);
     }
-    late Future<String> load;
-    load =
+    late final _ImageFlight flight;
+    void forget() {
+      if (identical(_images[key], flight)) _images.remove(key);
+    }
+
+    flight = _ImageFlight(foreground, forget);
+    _images[key] = flight;
+    flight.result =
         _request(
           'image',
           arguments: {
             'url': image.url,
             'fallback': image.fallback,
             'refresh': refresh,
+            'foreground': foreground,
           },
-        ).then((result) => result as String).catchError((
-          Object error,
-          StackTrace trace,
-        ) {
-          if (identical(_images[image], load)) {
-            _images.remove(image);
-          }
-          Error.throwWithStackTrace(error, trace);
+          cancellation: flight.stop,
+          onPromote: (promote) {
+            flight.promote = promote;
+            if (flight.foreground && !foreground) promote();
+          },
+          foreground: () => flight.foreground,
+        ).then((value) => value as String).whenComplete(() {
+          flight.done = true;
+          forget();
         });
-    _images[image] = load;
-    return load;
+    return flight.listen(cancellation, foreground);
   }
 
   @override
@@ -256,6 +326,7 @@ class PythonPixiv implements PixivSource, LocalLibrary {
     String? directory,
     int? pageIndex,
     bool saveCopy = false,
+    OperationCancellation? cancellation,
     required DownloadProgress onProgress,
   }) async {
     return await _request(
@@ -268,6 +339,7 @@ class PythonPixiv implements PixivSource, LocalLibrary {
       },
       timeout: null,
       onProgress: onProgress,
+      cancellation: cancellation,
     ) as String;
   }
 
@@ -276,6 +348,10 @@ class PythonPixiv implements PixivSource, LocalLibrary {
     Json arguments = const {},
     Duration? timeout = const Duration(minutes: 2),
     DownloadProgress? onProgress,
+    void Function(List<dynamic>)? onBatch,
+    OperationCancellation? cancellation,
+    void Function(void Function())? onPromote,
+    bool Function()? foreground,
   }) async {
     if (_closed) throw const PixivException('Pixure 已关闭。');
     final starting = _starting ??= _start();
@@ -287,8 +363,11 @@ class PythonPixiv implements PixivSource, LocalLibrary {
       rethrow;
     }
     if (_closed) throw const PixivException('Pixure 已关闭。');
+    if (cancellation?.cancelled == true) {
+      throw const PixivException('操作已取消。', code: 'cancelled');
+    }
     final id = ++_lastId;
-    final pending = _Pending(onProgress);
+    final pending = _Pending(operation, onProgress, onBatch, foreground);
     _pending[id] = pending;
     try {
       process.stdin.writeln(
@@ -298,90 +377,88 @@ class PythonPixiv implements PixivSource, LocalLibrary {
       _pending.remove(id);
       throw const PixivException('Python 桥接已断开，请重试。');
     }
+    void signal(String op) {
+      if (_closed || !identical(_pending[id], pending)) return;
+      try {
+        process.stdin.writeln(jsonEncode({'id': id, 'op': op}));
+      } on IOException {
+        // Bridge shutdown also settles any pending work.
+      }
+    }
+
+    if (cancellation != null) {
+      unawaited(cancellation.whenCancelled.then((_) => signal('cancel')));
+    }
+    onPromote?.call(() => signal('promote'));
     if (timeout == null) return pending.completer.future;
     return pending.completer.future.timeout(
       timeout,
       onTimeout: () {
+        if (cancellation != null) signal('cancel');
         _pending.remove(id);
         throw const PixivException('等待 Pixiv 响应超时，请重试。');
       },
     );
   }
 
-  Future<Process> _start() async {
-    final environment = Platform.environment;
-    final sibling = File(Platform.resolvedExecutable).parent.path;
-    final script = [
-      if (environment['PIXURE_BRIDGE_SCRIPT'] case final String value)
-        File(value),
-      File('$sibling/data/python/pixiv_bridge.py'),
-      File('bridge/pixiv_bridge.py'),
-      File('pixure_flutter/bridge/pixiv_bridge.py'),
-    ].where((file) => file.existsSync()).firstOrNull;
-    if (script == null) throw const PixivException('找不到 Pixure 的 Python 桥接脚本。');
-
-    final explicit = environment['PIXURE_PYTHON'];
-    final desktopRuntime = File(
-      '${environment['USERPROFILE']}/.dsh/dsh-runtimes/'
-      'dsh-primary-runtime/dependencies/python/python.exe',
-    );
-    final candidates = <(String, List<String>)>[
-      if (explicit != null && explicit.isNotEmpty)
-        (explicit, [])
-      else ...[
-        if (desktopRuntime.existsSync()) (desktopRuntime.path, []),
-        ('py.exe', ['-3']),
-        ('python.exe', []),
-      ],
-    ];
-    for (final (executable, flags) in candidates) {
-      try {
-        final process = await Process.start(executable, [
-          ...flags,
-          '-X',
-          'utf8',
-          '-u',
-          script.absolute.path,
-        ]);
-        _listen(process);
-        return process;
-      } on ProcessException {
-        // Continue trying the launchers installed on this machine.
-      }
+  @override
+  Future<RuntimeReport> checkRuntime() async {
+    try {
+      final hello =
+          await _request('hello', timeout: const Duration(seconds: 5)) as Json;
+      final checks = hello['checks'];
+      final detected = _runtimeReport!;
+      return (
+        python: detected.python,
+        pillow: detected.pillow,
+        edge: checks is Map ? checks['edge'] as bool? : detected.edge,
+        bridge: true,
+        issue: null,
+      );
+    } catch (error) {
+      return (
+        python: null,
+        pillow: null,
+        edge: null,
+        bridge: false,
+        issue: error.toString(),
+      );
     }
-    throw const PixivException(
-      '找不到 Python。请安装 Python 和 Pillow，或指定 PIXURE_PYTHON。',
-    );
   }
 
-  void _listen(Process process) {
-    String diagnostic = '';
-    final errors = process.stderr
-        .transform(const Utf8Decoder(allowMalformed: true))
-        .transform(const LineSplitter())
-        .forEach((line) => diagnostic = line);
-    final output = process.stdout
-        .transform(utf8.decoder)
-        .transform(const LineSplitter())
-        .forEach(_onLine);
-    unawaited(process.stdin.done.then<void>((_) {}, onError: (Object _) {}));
-    unawaited(
-      () async {
-        try {
-          await Future.wait<Object?>([process.exitCode, output, errors]);
-        } finally {
-          _starting = null;
-          final missingPillow = diagnostic.contains("No module named 'PIL'");
-          _failPending(
-            PixivException(
-              missingPillow
-                  ? 'Python 缺少 Pillow，请先安装项目依赖。'
-                  : 'Python 桥接已退出，请重试。',
-            ),
-          );
+  Future<Process> _start() async {
+    final connection = await _runtime.connect();
+    final process = _active = connection.process;
+    _runtimeReport = connection.report;
+    unawaited(_listen(connection));
+    return process;
+  }
+
+  Future<void> _listen(BridgeConnection connection) async {
+    final process = connection.process;
+    Future<void> read() async {
+      try {
+        while (await connection.lines.moveNext()) {
+          _onLine(connection.lines.current);
         }
-      }().catchError((Object _) {}),
-    );
+      } catch (_) {
+        process.kill();
+      } finally {
+        await connection.lines.cancel();
+      }
+    }
+
+    try {
+      await Future.wait<Object?>([process.exitCode, read(), connection.errors]);
+    } catch (_) {
+      // The same cleanup applies to closed pipes.
+    } finally {
+      if (identical(_active, process)) {
+        _active = null;
+        _starting = null;
+        _failPending(const PixivException('Python 桥接已退出，请重试。'));
+      }
+    }
   }
 
   void _onLine(String line) {
@@ -389,6 +466,10 @@ class PythonPixiv implements PixivSource, LocalLibrary {
     final id = message['id'];
     final pending = _pending[id];
     if (pending == null) return;
+    if (message['batch'] case final List items) {
+      pending.batch?.call(items);
+      return;
+    }
     if (message['progress'] is String) {
       pending.progress?.call((
         done: message['done'] as int? ?? 0,
@@ -398,6 +479,13 @@ class PythonPixiv implements PixivSource, LocalLibrary {
       return;
     }
     _pending.remove(id);
+    if (message['code'] != 'cancelled') {
+      LoadingPerformance.current.bridge(
+        pending.operation,
+        message['timing'],
+        foreground: pending.foreground?.call() ?? false,
+      );
+    }
     if (message['error'] case final String failure) {
       pending.completer.completeError(
         PixivException(failure, code: message['code'] as String?),
@@ -435,8 +523,44 @@ class PythonPixiv implements PixivSource, LocalLibrary {
 }
 
 class _Pending {
-  _Pending(this.progress);
+  _Pending(this.operation, this.progress, this.batch, this.foreground);
 
+  final String operation;
+  final bool Function()? foreground;
   final DownloadProgress? progress;
+  final void Function(List<dynamic>)? batch;
   final completer = Completer<Object?>();
+}
+
+const _imageCancelled = PixivException('已取消过时的预览。', code: 'cancelled');
+
+class _ImageFlight {
+  _ImageFlight(this.foreground, this.forget);
+  final void Function() forget;
+  final stop = OperationCancellation();
+  late final Future<String> result;
+  void Function()? promote;
+  bool foreground, done = false;
+  var _listeners = 0;
+
+  Future<String> listen(OperationCancellation? consumer, bool urgent) async {
+    if (urgent && !foreground) {
+      foreground = true;
+      promote?.call();
+    }
+    _listeners++;
+    try {
+      if (consumer == null) return await result;
+      return await Future.any([
+        result,
+        consumer.whenCancelled.then<String>((_) => throw _imageCancelled),
+      ]);
+    } finally {
+      _listeners--;
+      if (_listeners == 0 && !done) {
+        forget();
+        stop.cancel();
+      }
+    }
+  }
 }
