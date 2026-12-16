@@ -12,12 +12,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Iterable
 
-from PIL import Image, ImageFile
+from PIL import Image
 
 from .models import FLAG_DELETE, FLAG_KEEP, FLAG_MAYBE, ImageItem
 from .state import StateStore
-
-ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 IMAGE_EXTS: frozenset[str] = frozenset(
     {

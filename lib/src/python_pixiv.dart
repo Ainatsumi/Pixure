@@ -215,7 +215,11 @@ class PythonPixiv implements PixivSource, LocalLibrary {
   );
 
   @override
-  Future<String> image(PixivImageRef image) {
+  Future<String> accountId() async => await _request('accountId') as String;
+
+  @override
+  Future<String> image(PixivImageRef image, {bool refresh = false}) {
+    if (refresh) _images.removeWhere((key, _) => key.url == image.url);
     final prior = _images.remove(image);
     if (prior != null) {
       _images[image] = prior;
@@ -228,7 +232,11 @@ class PythonPixiv implements PixivSource, LocalLibrary {
     load =
         _request(
           'image',
-          arguments: {'url': image.url, 'fallback': image.fallback},
+          arguments: {
+            'url': image.url,
+            'fallback': image.fallback,
+            'refresh': refresh,
+          },
         ).then((result) => result as String).catchError((
           Object error,
           StackTrace trace,
@@ -247,6 +255,7 @@ class PythonPixiv implements PixivSource, LocalLibrary {
     PixivWork work, {
     String? directory,
     int? pageIndex,
+    bool saveCopy = false,
     required DownloadProgress onProgress,
   }) async {
     return await _request(
@@ -255,6 +264,7 @@ class PythonPixiv implements PixivSource, LocalLibrary {
         'work': work.id,
         'directory': directory,
         'pageIndex': pageIndex,
+        'saveCopy': saveCopy,
       },
       timeout: null,
       onProgress: onProgress,

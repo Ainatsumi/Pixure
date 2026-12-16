@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from http.client import HTTPException
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -153,6 +154,7 @@ class _Artwork:
     author_id: str
     tags: tuple[str, ...]
     pages: list[_Page]
+    restricted: bool = False
 
 
 def artwork_id(value: str) -> str:
@@ -223,6 +225,7 @@ def _read_artwork(profile: Path, work: str, cancel) -> _Artwork:
                     return {{
                         count: detail.body.pageCount,
                         title: detail.body.title,
+                        restricted: detail.body.xRestrict !== 0,
                         author: detail.body.userName,
                         authorId: detail.body.userId,
                         tags: (detail.body.tags?.tags ?? []).map(item => item.tag),
@@ -258,6 +261,7 @@ def _read_artwork(profile: Path, work: str, cancel) -> _Artwork:
     author_id = str(result.get("authorId") or "")
     tags = result.get("tags")
     return _Artwork(
+        restricted=result.get("restricted", True),
         title=title if isinstance(title, str) and title else work,
         author=author if isinstance(author, str) else "",
         author_id=author_id if re.fullmatch(_ID, author_id) else "",
@@ -300,6 +304,9 @@ def _download(page: _Page, destination: Path, cancel) -> None:
             while chunk := response.read(256 * 1024):
                 _check_cancel(cancel)
                 out.write(chunk)
+            length = response.headers.get("Content-Length")
+            if length is not None and (not length.isdecimal() or out.tell() != int(length)):
+                raise OSError(f"原图传输不完整，请重试：{page.filename}")
     except HTTPError as error:
         raise OSError(f"下载 {page.filename} 失败（HTTP {error.code}）。") from error
     except URLError as error:
@@ -322,7 +329,7 @@ def _verify_original(path: Path, page: _Page) -> None:
 
 
 def download_work(value: str, output: Path, profile: Path, on_progress=None, cancel=None,
-                  *, page_index: int | None = None, pages: list[_Page] | None = None) -> Path:
+                  *, save_copy: bool = False, page_index: int | None = None, pages: list[_Page] | None = None) -> Path:
     work = artwork_id(value)
     target = output / work
     _check_cancel(cancel)
@@ -342,27 +349,51 @@ def download_work(value: str, output: Path, profile: Path, on_progress=None, can
             destination = target / page.filename
             if on_progress:
                 on_progress(done, total, f"正在处理 {page.filename}")
-            if not destination.exists():
+            number = page_index if page_index is not None else done
+            if not _matches(destination, page, work, number):
                 staged = Path(temp) / page.filename
                 _download(page, staged, cancel)
                 _check_cancel(cancel)
-                try:
-                    # Publish a complete file without replacing an existing original.
-                    if os.name == "nt":
-                        staged.rename(destination)
-                    else:
-                        os.link(staged, destination)
-                except FileExistsError:
-                    _verify_existing(destination, page)
-            else:
-                _verify_existing(destination, page)
+                receipt = _receipt(staged, page, work, number)
+                for suffix in range(1000):
+                    try:
+                        if os.name == "nt":
+                            staged.rename(destination)
+                        else:
+                            os.link(staged, destination)
+                        break
+                    except FileExistsError:
+                        if destination.is_file() and _receipt(destination, page, work, number) == receipt:
+                            break
+                        if not save_copy:
+                            raise FileExistsError(f"同名文件与原图不同，已保留原文件：{page.filename}")
+                        destination = target / f"{staged.stem} ({suffix + 1}){staged.suffix}"
+                else:
+                    raise FileExistsError("同名文件过多，请更换保存目录。")
+                record = Path(temp) / "receipt.json"
+                record.write_text(json.dumps(receipt), encoding="utf-8")
+                record.replace(_record_path(destination))
             if on_progress:
                 on_progress(done + 1, total, f"已保存 {page.filename}")
     return target
 
 
-def _verify_existing(destination: Path, page: _Page) -> None:
+def _record_path(path):
+    return path.with_name(f".{path.name}.pixure.json")
+
+
+def _receipt(path, page, work, number):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(256 * 1024):
+            digest.update(chunk)
+    return dict(work=work, page=number + 1, source=page.url,
+                size=path.stat().st_size, sha256=digest.hexdigest())
+
+
+def _matches(path, page, work, number):
     try:
-        _verify_original(destination, page)
-    except (OSError, ValueError) as error:
-        raise FileExistsError(f"同名文件无法验证：{destination}。请选择其他保存位置。") from error
+        saved = json.loads(_record_path(path).read_text(encoding="utf-8"))
+        return path.is_file() and saved == _receipt(path, page, work, number)
+    except (OSError, ValueError):
+        return False

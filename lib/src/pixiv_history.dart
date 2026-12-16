@@ -32,7 +32,7 @@ class PixivHistory {
                   _workId.hasMatch(value['id'] as String)) {
             try {
               final work = PixivWork.fromJson(value);
-              if (work.pageCount < 1) continue;
+              if (work.privateWork || work.pageCount < 1) continue;
               final page = (row['page'] as int).clamp(0, work.pageCount - 1);
               visits.putIfAbsent(work.id, () => (work: work, page: page));
               if (visits.length == _limit) break;
@@ -55,6 +55,7 @@ class PixivHistory {
       _entries.where((visit) => visit.work.id == workId).firstOrNull?.page;
 
   Future<void> record(PixivWork work, int page) {
+    if (work.privateWork) return Future.value();
     _entries = List.unmodifiable([
       (work: work, page: page),
       ..._entries.where((visit) => visit.work.id != work.id).take(_limit - 1),

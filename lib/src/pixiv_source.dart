@@ -13,6 +13,7 @@ class PixivWork extends GalleryEntry {
     required this.pageCount,
     required this.cover,
     this.bookmarked,
+    this.restricted = false,
     this.authorId = '',
     this.tags = const [],
     this.thumbnailUrl = '',
@@ -25,6 +26,7 @@ class PixivWork extends GalleryEntry {
       id: json['id'] as String,
       title: json['title'] as String,
       author: json['author'] as String,
+      restricted: json['restricted'] == true,
       bookmarked: json['bookmarked'] as bool?,
       authorId: json['authorId'] as String? ?? '',
       tags: (json['tags'] as List?)?.cast<String>() ?? const [],
@@ -46,6 +48,10 @@ class PixivWork extends GalleryEntry {
   final String title;
   final String author;
   final bool? bookmarked;
+  final bool restricted;
+  bool get privateWork =>
+      restricted ||
+      tags.any((tag) => const {'R-18', 'R-18G'}.contains(tag.toUpperCase()));
   final String authorId;
   final List<String> tags;
   @override
@@ -244,11 +250,13 @@ abstract interface class PixivSource {
     PixivBookmark expected,
     PixivVisibility? visibility,
   );
-  Future<String> image(PixivImageRef image);
+  Future<String> accountId();
+  Future<String> image(PixivImageRef image, {bool refresh = false});
   Future<String> download(
     PixivWork work, {
     String? directory,
     int? pageIndex,
+    bool saveCopy = false,
     required DownloadProgress onProgress,
   });
   void close();

@@ -80,6 +80,7 @@ class PixivItem(ImageItem):
     author: str = ""
     author_id: str = ""
     tags: tuple[str, ...] = ()
+    restricted: bool = False
     page_count: int = 1
     image_url: str = ""
     fallback_url: str = ""
@@ -139,6 +140,10 @@ class PixivGallery:
             open_login(self.profile)
             self._metadata.clear()
             self._author_ids.clear()
+
+    def account_id(self):
+        with self._list_tab("/bookmark.php") as browser:
+            return self._own_user(browser)
 
     def login_status(self):
         with self._session:
@@ -553,6 +558,7 @@ class PixivGallery:
                 date = 0
             items.append(PixivItem(
                 path=self._cache_path(thumbnail), work_id=work, title=row.get("title") or work,
+                restricted=str(row.get("xRestrict", row.get("x_restrict", 0))) != "0",
                 tags=tuple(tag for tag in (row.get("tags") or []) if isinstance(tag, str)),
                 bookmarked=isinstance(row["bookmarkData"], dict) if "bookmarkData" in row else None,
                 author=row.get("userName") or row.get("user_name") or "",
@@ -565,10 +571,14 @@ class PixivGallery:
     def _cache_path(self, url):
         return self.cache / sha256(url.encode("utf-8")).hexdigest()
 
-    def image_path(self, item):
+    def image_path(self, item, *, refresh=False):
         if not isinstance(item, PixivItem):
             return item.path
-        if item.path.is_file():
+        if item.path != self._cache_path(item.image_url):
+            raise ValueError("无效的预览缓存路径。")
+        if refresh:
+            item.path.unlink(missing_ok=True)
+        elif item.path.is_file():
             return item.path
         self.cache.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=self.cache, delete=False) as output:
@@ -584,6 +594,8 @@ class PixivGallery:
                 output.close()
                 with Image.open(staged) as image:
                     image.verify()
+                with Image.open(staged) as image:
+                    image.load()
                 if not item.path.is_file():
                     try:
                         staged.replace(item.path)
@@ -619,7 +631,7 @@ class PixivGallery:
         url = _image_url(cover.preview) or cover.url
         return PixivItem(
             path=self._cache_path(url), work_id=work, title=artwork.title,
-            author=artwork.author, author_id=artwork.author_id, tags=artwork.tags,
+            author=artwork.author, author_id=artwork.author_id, tags=artwork.tags, restricted=artwork.restricted,
             page_count=len(artwork.pages),
             image_url=url, width=cover.width, height=cover.height,
         )
@@ -637,9 +649,9 @@ class PixivGallery:
             ))
         return items
 
-    def download(self, reference, destination, progress, cancel, *, page_index=None):
+    def download(self, reference, destination, progress, cancel, *, page_index=None, save_copy=False):
         work = artwork_id(reference)
         progress(0, 0, f"正在读取 Pixiv 作品 {work}…")
         pages = self._artwork(work, cancel).pages
         return download_work(work, destination, self.profile, progress, cancel,
-                             page_index=page_index, pages=pages)
+                             page_index=page_index, pages=pages, save_copy=save_copy)

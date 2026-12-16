@@ -14,6 +14,23 @@ constexpr wchar_t kWindowTitle[] = L"Pixure " PIXURE_WIDE_LITERAL(FLUTTER_VERSIO
 
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command) {
+  // Keep this handle open for the lifetime of the process, including shutdown.
+  const HANDLE singleton = CreateMutexW(nullptr, FALSE, L"Local\\PixureGallery");
+  if (!singleton) return EXIT_FAILURE;
+  if (GetLastError() == ERROR_ALREADY_EXISTS) {
+    for (int attempt = 0; attempt < 100; ++attempt) {
+      HWND previous = FindWindowW(L"PixureGalleryWindow", nullptr);
+      if (previous && IsWindowVisible(previous)) {
+        if (IsIconic(previous)) ShowWindowAsync(previous, SW_RESTORE);
+        if (!SetForegroundWindow(previous)) FlashWindow(previous, TRUE);
+        break;
+      }
+      Sleep(50);
+    }
+    CloseHandle(singleton);
+    return EXIT_SUCCESS;
+  }
+
   // Attach to console when present (e.g., 'flutter run') or create a
   // new console when running with a debugger.
   if (!::AttachConsole(ATTACH_PARENT_PROCESS) && ::IsDebuggerPresent()) {

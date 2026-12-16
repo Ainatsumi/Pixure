@@ -18,10 +18,13 @@ class DownloadTask {
   PixivDownloadProgress progress = (done: 0, total: 0, folder: null);
   String? savedFolder;
   Object? error;
+  String? owner;
+  bool saveCopy = false;
+  bool needsLogin = false;
 
   String get scope => pageIndex == null ? '全部' : '第 ${pageIndex! + 1} 页';
   String get label => switch (state) {
-    DownloadState.paused => '待继续',
+    DownloadState.paused => needsLogin ? '等待验证账号' : '待继续',
     DownloadState.waiting => '排队中',
     DownloadState.running => '正在下载',
     DownloadState.failed => '下载失败',
@@ -34,6 +37,9 @@ class DownloadTask {
     'pageCount': work.pageCount,
     'directory': directory,
     'pageIndex': pageIndex,
+    'owner': owner,
+    'needsLogin': needsLogin,
+    'saveCopy': saveCopy,
   };
 
   factory DownloadTask.restore(Map<String, dynamic> json) {
@@ -49,18 +55,22 @@ class DownloadTask {
     }
     // The bridge refreshes page metadata by ID before each transfer.
     return DownloadTask(
-      PixivWork(
-        id: id,
-        title: json['title'] as String,
-        pageCount: count,
-        author: '',
-        width: 0,
-        height: 0,
-        cover: (url: '', fallback: ''),
-      ),
-      directory,
-      page,
-    )..state = DownloadState.paused;
+        PixivWork(
+          id: id,
+          title: json['title'] as String,
+          pageCount: count,
+          author: '',
+          width: 0,
+          height: 0,
+          cover: (url: '', fallback: ''),
+        ),
+        directory,
+        page,
+      )
+      ..state = DownloadState.paused
+      ..owner = json['owner'] as String?
+      ..saveCopy = json['saveCopy'] == true
+      ..needsLogin = json['needsLogin'] == true;
   }
 }
 
@@ -72,6 +82,49 @@ class DownloadQueue extends ChangeNotifier {
   DownloadTask? current;
   VoidCallback? onLoginRequired;
   bool saveFailed = false;
+  bool _blocked = false;
+  String? account;
+  bool signedIn = false;
+
+  void pauseForLogin() {
+    if (_closed || _blocked) return;
+    _blocked = true;
+    for (final t in tasks.where(
+      (t) => t.state == DownloadState.waiting || t == current,
+    )) {
+      t.owner ??= account;
+      t.needsLogin = true;
+      if (t != current) t.state = DownloadState.paused;
+    }
+    _save();
+    notifyListeners();
+  }
+
+  void clearBlock() {
+    _blocked = false;
+  }
+
+  bool resumeAccount(String verified) {
+    if (_closed || verified.isEmpty) return false;
+    account = verified;
+    signedIn = true;
+    _blocked = false;
+    var matched = true;
+    for (final t in tasks.where((t) => t.needsLogin && t != current)) {
+      if (t.owner != null && t.owner != verified) {
+        matched = false;
+        continue;
+      }
+      t.owner = verified;
+      t.needsLogin = false;
+      t.state = DownloadState.waiting;
+      t.error = null;
+    }
+    _save();
+    _advance();
+    return matched;
+  }
+
   bool _closed = false;
   Future<void> _writes = Future.value();
 
@@ -124,7 +177,12 @@ class DownloadQueue extends ChangeNotifier {
         )) {
       return false;
     }
-    tasks.add(DownloadTask(work, directory, pageIndex));
+    tasks.add(
+      DownloadTask(work, directory, pageIndex)
+        ..owner = account
+        ..needsLogin = _blocked
+        ..state = _blocked ? DownloadState.paused : DownloadState.waiting,
+    );
     _save();
     _advance();
     return true;
@@ -135,6 +193,15 @@ class DownloadQueue extends ChangeNotifier {
         !tasks.contains(task) ||
         (task.state != DownloadState.failed &&
             task.state != DownloadState.paused)) {
+      return;
+    }
+    if (task.needsLogin) return;
+    if (_blocked) {
+      task.needsLogin = true;
+      task.state = DownloadState.paused;
+      task.error = null;
+      _save();
+      notifyListeners();
       return;
     }
     tasks.remove(task);
@@ -170,10 +237,22 @@ class DownloadQueue extends ChangeNotifier {
     await _writes;
     if (_closed) return;
     try {
+      if ((signedIn || task.owner != null) && account == null) {
+        account = await source.accountId();
+      }
+      if (_closed) return;
+      if (_blocked || (task.owner != null && task.owner != account)) {
+        task.needsLogin = true;
+        task.state = DownloadState.paused;
+        return;
+      }
+      task.owner ??= account;
+      if (task.owner != null) _save();
       task.savedFolder = await source.download(
         task.work,
         directory: task.directory,
         pageIndex: task.pageIndex,
+        saveCopy: task.saveCopy,
         onProgress: (progress) {
           if (_closed || current != task) return;
           task.progress = progress;
@@ -183,15 +262,23 @@ class DownloadQueue extends ChangeNotifier {
       task.state = DownloadState.saved;
     } catch (error) {
       if (!_closed && error is PixivException && error.requiresLogin) {
-        onLoginRequired?.call();
+        final first = !_blocked;
+        pauseForLogin();
+        task.needsLogin = true;
+        task.state = DownloadState.paused;
+        if (first) onLoginRequired?.call();
+      } else {
+        task.error = error;
+        task.state = DownloadState.failed;
       }
-      task.error = error;
-      task.state = DownloadState.failed;
+    } finally {
+      if (!_closed) {
+        if (task.state != DownloadState.paused) task.needsLogin = false;
+        current = null;
+        _save();
+        _advance();
+      }
     }
-    if (_closed) return;
-    current = null;
-    _save();
-    _advance();
   }
 
   @override

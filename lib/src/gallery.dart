@@ -31,7 +31,8 @@ class GalleryHome extends StatefulWidget {
     this.preferences,
     this.downloads,
     super.key,
-  }) : _discovery = null,
+  }) : _privateBranch = false,
+       _discovery = null,
        _sharedSession = null,
        _returnLabel = null;
 
@@ -39,6 +40,7 @@ class GalleryHome extends StatefulWidget {
     this._discovery,
     this._sharedSession,
     this._returnLabel, {
+    required this._privateBranch,
     required this.source,
     required this.localLibrary,
     required this.layouts,
@@ -52,6 +54,7 @@ class GalleryHome extends StatefulWidget {
   final PixivHistory? history;
   final SearchPreferences? preferences;
   final DownloadQueue? downloads;
+  final bool _privateBranch;
   final PixivDiscovery? _discovery;
   final _GallerySession? _sharedSession;
   final String? _returnLabel;
@@ -100,6 +103,7 @@ class _GallerySession extends ChangeNotifier {
   final PixivHistory history;
   final DownloadQueue download;
   bool hideStatus = false;
+  bool privateBrowsing = false;
   String? directory;
   PixivLoginStatus? loginStatus;
   var loginCheckId = 0;
@@ -199,6 +203,10 @@ class _GalleryHomeState extends State<GalleryHome> {
   List<LocalImage> _localImages = [];
   MaterialPageRoute<void>? _viewerRoute;
 
+  bool get _private =>
+      _session.privateBrowsing ||
+      widget._privateBranch ||
+      _feed.kind.isAgeRestricted;
   bool get _related => widget._discovery != null;
   bool get _loggingIn => _session.loggingIn;
   bool get _canDownload => !_loggingIn;
@@ -520,6 +528,7 @@ class _GalleryHomeState extends State<GalleryHome> {
       if (personal != null || feed.kind.isAgeRestricted) {
         _session.update(() {
           if (personal != null) {
+            _queue.account = personal.owner;
             _session.personalOwner = personal.owner;
             _session.personalVerified = true;
           }
@@ -648,7 +657,9 @@ class _GalleryHomeState extends State<GalleryHome> {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('清空最近浏览？'),
-        content: const Text('浏览记录和续看页码将从这台电脑上移除。'),
+        content: const Text(
+          '清除本机所有 Pixiv 账号共用的浏览记录和续看页码，包括已屏蔽作品。搜索记录、图片缓存和下载文件会保留。',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(false),
@@ -769,7 +780,7 @@ class _GalleryHomeState extends State<GalleryHome> {
   }
 
   void _searchKeyword(String value) {
-    unawaited(_saveSearch(_prefs.record(value)));
+    if (!_private) unawaited(_saveSearch(_prefs.record(value)));
     if (value == _lastSearch?.query &&
         _searchFilters == _lastSearch?.searchFilters) {
       _showFeed(_lastSearch!);
@@ -852,11 +863,14 @@ class _GalleryHomeState extends State<GalleryHome> {
       // A failed check leaves the status unknown.
     }
     if (request == _session.loginCheckId) {
+      _queue.signedIn = status == PixivLoginStatus.signedIn;
       _session.update(() => _session.loginStatus = status);
     }
   }
 
   void _requireLogin() {
+    if (_session.loginRequired) return;
+    _queue.pauseForLogin();
     _session.update(() {
       _session.knownBookmarks.clear();
       _session.loginCheckId++;
@@ -877,6 +891,8 @@ class _GalleryHomeState extends State<GalleryHome> {
     _notice('请在 Edge 登录 Pixiv。登录成功后会自动返回，关窗可取消。');
     try {
       final status = await widget.source.login();
+      _queue.signedIn = status == PixivLoginStatus.signedIn;
+      _queue.account = null;
       _session.update(() {
         _session.loginStatus = status;
         if (status == PixivLoginStatus.signedIn) _session.loginRequired = false;
@@ -887,7 +903,10 @@ class _GalleryHomeState extends State<GalleryHome> {
         PixivLoginStatus.signedOut => '已取消 Pixiv 登录',
         PixivLoginStatus.unknown => '暂时无法验证 Pixiv 登录状态',
       });
-      if (status == PixivLoginStatus.signedIn) unawaited(_activateWindow());
+      if (status == PixivLoginStatus.signedIn) {
+        unawaited(_activateWindow());
+        await _resumeDownloads();
+      }
       return status == PixivLoginStatus.signedIn;
     } catch (error) {
       _session.update(() => _session.loginStatus = PixivLoginStatus.unknown);
@@ -895,6 +914,21 @@ class _GalleryHomeState extends State<GalleryHome> {
       return false;
     } finally {
       _session.update(() => _session.loggingIn = false);
+    }
+  }
+
+  Future<void> _resumeDownloads() async {
+    try {
+      if (!_queue.tasks.any((t) => t.needsLogin)) {
+        _queue.clearBlock();
+        return;
+      }
+      final account = await widget.source.accountId();
+      if (!mounted) return;
+      if (!_queue.resumeAccount(account)) _notice('账号不同，原账号的下载仍已暂停。请切回原账号。');
+    } catch (error) {
+      if (error is PixivException && error.requiresLogin) _requireLogin();
+      _notice('暂未能核对下载账号，任务已保留。$error');
     }
   }
 
@@ -921,6 +955,17 @@ class _GalleryHomeState extends State<GalleryHome> {
 
   Future<void> _retryDownload(DownloadTask task) async {
     if (!_canDownload) return;
+    if (task.needsLogin) {
+      if (_session.loginStatus != PixivLoginStatus.signedIn ||
+          (task.owner != null &&
+              _queue.account != null &&
+              task.owner != _queue.account)) {
+        await _openLogin();
+      } else {
+        await _resumeDownloads();
+      }
+      return;
+    }
     if (task.error case final PixivException error when error.requiresLogin) {
       if (_session.loginStatus != PixivLoginStatus.signedIn &&
           !await _openLogin()) {
@@ -1054,12 +1099,28 @@ class _GalleryHomeState extends State<GalleryHome> {
             if (task.state == DownloadState.paused)
               TextButton(
                 onPressed: _canDownload ? () => _retryDownload(task) : null,
-                child: const Text('继续'),
+                child: Text(task.needsLogin ? '验证账号并继续' : '继续'),
+              ),
+            if (error is PixivException && error.code == 'exists')
+              TextButton(
+                onPressed: _canDownload
+                    ? () {
+                        task.saveCopy = true;
+                        _retryDownload(task);
+                      }
+                    : null,
+                child: const Text('另存副本'),
               ),
             if (error != null)
               TextButton(
                 onPressed: _canDownload ? () => _retryDownload(task) : null,
-                child: Text(_needsLogin(error) ? '登录后重试下载' : '重试下载'),
+                child: Text(
+                  error is PixivException && error.code == 'exists'
+                      ? '重新核验'
+                      : _needsLogin(error)
+                      ? '登录后重试下载'
+                      : '重试下载',
+                ),
               ),
             if (folder != null &&
                 !running &&
@@ -1115,6 +1176,7 @@ class _GalleryHomeState extends State<GalleryHome> {
       LocalImage() => (
         key: (entry.path, entry.revision, maxEdge),
         load: () => widget.localLibrary.localPreview(entry, maxEdge),
+        refresh: null,
       ),
       PixivWork() => _remotePicture(
         maxEdge <= 480 ? entry.thumbnail : entry.cover,
@@ -1123,8 +1185,11 @@ class _GalleryHomeState extends State<GalleryHome> {
     };
   }
 
-  GalleryPicture _remotePicture(PixivImageRef image) =>
-      (key: image, load: () => widget.source.image(image));
+  GalleryPicture _remotePicture(PixivImageRef image) => (
+    key: image,
+    load: () => widget.source.image(image),
+    refresh: () => widget.source.image(image, refresh: true),
+  );
 
   Widget _entryAction(GalleryEntry entry, {int? pageIndex, int pageCount = 1}) {
     if (entry is LocalImage) {
@@ -1189,19 +1254,20 @@ class _GalleryHomeState extends State<GalleryHome> {
     final initialPage = _isHistory
         ? _session.history.lastPage(work.id) ?? 0
         : 0;
-    final trackHistory = !_feed.kind.isAgeRestricted;
+    var privateViewer = _private || (work is PixivWork && work.privateWork);
     final route = MaterialPageRoute<void>(
       settings: RouteSettings(arguments: work),
       builder: (context) => ArtworkViewer(
         work: work,
         initialPage: initialPage,
-        onViewed: trackHistory
-            ? (work, page) => unawaited(_recordVisit(work, page))
-            : null,
+        onViewed: (details, page) {
+          if (!privateViewer) unawaited(_recordVisit(details, page));
+        },
         loadPages: () async {
           if (work is PixivWork) {
             try {
               final artwork = await widget.source.details(work);
+              privateViewer = privateViewer || artwork.work.privateWork;
               return (
                 details: artwork.work,
                 aspects: [for (final page in artwork.pages) page.aspect],
@@ -1242,7 +1308,9 @@ class _GalleryHomeState extends State<GalleryHome> {
         showInfo: !widget.layouts.enabled(GalleryOption.hideInfo),
         status: _downloadStatus(),
         onReauthenticate: work is PixivWork ? _openLogin : null,
-        onDiscover: work is PixivWork ? _browseRelated : null,
+        onDiscover: work is PixivWork
+            ? (target) => _browseRelated(target, privateBranch: privateViewer)
+            : null,
       ),
     );
     _viewerRoute = route;
@@ -1254,7 +1322,11 @@ class _GalleryHomeState extends State<GalleryHome> {
     );
   }
 
-  void _browseRelated(PixivDiscovery target, {String returnLabel = '返回作品'}) {
+  void _browseRelated(
+    PixivDiscovery target, {
+    String returnLabel = '返回作品',
+    bool privateBranch = false,
+  }) {
     if (_loggingIn) {
       _notice('当前操作完成后可继续浏览。');
       return;
@@ -1267,6 +1339,7 @@ class _GalleryHomeState extends State<GalleryHome> {
                 target,
                 _session,
                 returnLabel,
+                privateBranch: privateBranch || _private,
                 source: widget.source,
                 localLibrary: widget.localLibrary,
                 layouts: widget.layouts,
@@ -1324,6 +1397,24 @@ class _GalleryHomeState extends State<GalleryHome> {
           child: const Text('关注动态'),
         ),
         const Divider(height: 1),
+        MenuItemButton(
+          leadingIcon: Icon(
+            _session.privateBrowsing
+                ? Icons.visibility_off
+                : Icons.visibility_outlined,
+          ),
+          onPressed: () {
+            _session.update(
+              () => _session.privateBrowsing = !_session.privateBrowsing,
+            );
+            _notice(
+              _session.privateBrowsing
+                  ? '本次运行暂停记录浏览和搜索。图片缓存、下载及 Pixiv 端记录不受影响。'
+                  : '已恢复记录浏览和搜索',
+            );
+          },
+          child: Text(_session.privateBrowsing ? '退出私密浏览' : '私密浏览'),
+        ),
         MenuItemButton(
           leadingIcon: const Icon(Icons.login_rounded),
           onPressed: _feed.loading ? null : _loginFromMenu,
@@ -1926,7 +2017,8 @@ class _GalleryHomeState extends State<GalleryHome> {
               if (_isHistory)
                 IconButton(
                   tooltip: '清空最近浏览',
-                  onPressed: entries.isEmpty || _clearingHistory
+                  onPressed:
+                      _session.history.entries.isEmpty || _clearingHistory
                       ? null
                       : _clearHistory,
                   icon: const Icon(Icons.delete_outline_rounded),
@@ -1956,6 +2048,11 @@ class _GalleryHomeState extends State<GalleryHome> {
             id: _feed.query,
             source: widget.source,
             onLogin: _openLogin,
+            onExpired: () {
+              if (_session.loginStatus != PixivLoginStatus.signedOut) {
+                _requireLogin();
+              }
+            },
             avatar: _artistAvatar,
             onChanged: _publishFollowChange,
             onOwnerRead: _checkProfileOwner,
@@ -2236,6 +2333,10 @@ class _GalleryHomeState extends State<GalleryHome> {
   }
 
   void _checkProfileOwner(String? owner) {
+    if (owner == null && _session.loginStatus == PixivLoginStatus.signedIn) {
+      _requireLogin();
+      return;
+    }
     if (_session.personalOwner == null || owner == _session.personalOwner) {
       return;
     }
@@ -2321,6 +2422,11 @@ class _GalleryHomeState extends State<GalleryHome> {
         work: work,
         source: widget.source,
         onLogin: _openLogin,
+        onExpired: () {
+          if (_session.loginStatus != PixivLoginStatus.signedOut) {
+            _requireLogin();
+          }
+        },
         onRead: (value) {
           if (!_session.knownBookmarks.containsKey(work.id) ||
               _session.knownBookmarks[work.id] != (value.id != null)) {

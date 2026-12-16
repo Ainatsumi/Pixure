@@ -36,6 +36,7 @@ def serialize(item: PixivItem) -> dict:
         "author": item.author,
         "authorId": item.author_id,
         "tags": item.tags,
+        "restricted": item.restricted,
         "width": item.width or 0,
         "height": item.height or 0,
         "pageCount": item.page_count,
@@ -98,6 +99,8 @@ class Bridge:
             ]
         if operation == "localPreview":
             return self.local_preview(Path(request["path"]), request["maxEdge"])
+        if operation == "accountId":
+            return self.gallery.account_id()
         if operation == "authStatus":
             return self.gallery.login_status()
         if operation == "login":
@@ -195,7 +198,7 @@ class Bridge:
                 image_url=url,
                 fallback_url=_image_url(request.get("fallback")),
             )
-            return str(self.gallery.image_path(item))
+            return str(self.gallery.image_path(item, refresh=request.get("refresh") is True))
         if operation == "download":
             destination = Path(request.get("directory") or self.home / "pixiv").expanduser()
             if not destination.is_absolute():
@@ -211,6 +214,7 @@ class Bridge:
 
             path = self.gallery.download(
                 work, destination, progress, self.closed, page_index=page_index,
+                save_copy=request.get("saveCopy") is True,
             )
             return str(path)
         raise ValueError("未知的 Pixiv 桥接请求。")

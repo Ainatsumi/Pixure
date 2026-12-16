@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pixure/main.dart';
+import 'package:pixure/src/gallery_image.dart';
 import 'package:pixure/src/search_preferences.dart';
 import 'package:pixure/src/download_queue.dart';
 import 'package:pixure/src/gallery_layouts.dart';
@@ -47,6 +48,7 @@ class _FixtureSource implements PixivSource, LocalLibrary {
   var loginState = PixivLoginStatus.signedOut;
   var nextLoginState = PixivLoginStatus.signedOut;
   var pagesNeedLogin = false;
+  var restrictedDetail = false;
   final pageRequests = <String>[];
   final scanned = <String>[];
   PixivBookmark bookmarkValue = (owner: '302', id: null, visibility: null);
@@ -179,7 +181,12 @@ class _FixtureSource implements PixivSource, LocalLibrary {
     if (pagesNeedLogin && loginState != PixivLoginStatus.signedIn) {
       throw const PixivException('Pixiv 要求登录。请登录后重试。', code: 'login_required');
     }
-    return (work: value, pages: [value, value, value]);
+    return (
+      work: restrictedDetail
+          ? PixivWork.fromJson({...value.toHistoryJson(), 'restricted': true})
+          : value,
+      pages: [value, value, value],
+    );
   }
 
   @override
@@ -207,7 +214,10 @@ class _FixtureSource implements PixivSource, LocalLibrary {
   }
 
   @override
-  Future<String> image(PixivImageRef image) async {
+  Future<String> accountId() async => bookmarkValue.owner;
+
+  @override
+  Future<String> image(PixivImageRef image, {bool refresh = false}) async {
     imageRequests.add(image.url);
     return File('assets/pixure.png').absolute.path;
   }
@@ -219,6 +229,7 @@ class _FixtureSource implements PixivSource, LocalLibrary {
     PixivWork value, {
     String? directory,
     int? pageIndex,
+    bool saveCopy = false,
     required DownloadProgress onProgress,
   }) async {
     downloadedId = value.id;
@@ -243,7 +254,203 @@ Future<void> _chooseRanking(WidgetTester tester, String label) async {
   await tester.pumpAndSettle();
 }
 
+class _ExpiredBookmark extends _FixtureSource {
+  @override
+  Future<PixivBookmark> bookmark(PixivWork work) async =>
+      throw const PixivException('登录已过期', code: 'login_required');
+}
+
 void main() {
+  Future<void> start(
+    WidgetTester t,
+    _FixtureSource src, {
+    PixivHistory? history,
+    SearchPreferences? prefs,
+  }) async {
+    t.view.physicalSize = const Size(1240, 750);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.resetPhysicalSize);
+    addTearDown(t.view.resetDevicePixelRatio);
+    await t.pumpWidget(
+      PixureApp(
+        source: src,
+        localLibrary: src,
+        layouts: GalleryLayouts(),
+        history: history,
+        preferences: prefs,
+      ),
+    );
+    await t.pumpAndSettle();
+  }
+
+  testWidgets('cache decode refreshes once and manual retry stays available', (
+    t,
+  ) async {
+    var refreshes = 0;
+    final path = File('assets/pixure.png').absolute.path;
+    await t.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: GalleryImage(
+            picture: (
+              key: 'one',
+              load: () async => path,
+              refresh: () async {
+                refreshes++;
+                return path;
+              },
+            ),
+            fit: BoxFit.contain,
+            showErrors: true,
+          ),
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    Widget fail() => t.widget<Image>(find.byType(Image)).errorBuilder!(
+      t.element(find.byType(Image)),
+      StateError('decode'),
+      null,
+    );
+    expect(fail(), isA<SizedBox>());
+    t.binding.scheduleFrame();
+    await t.pump();
+    await t.pumpAndSettle();
+    expect(refreshes, 1);
+    final fallback = fail();
+    await t.pumpAndSettle();
+    expect(refreshes, 1);
+    expect(fallback, isA<ColoredBox>());
+  });
+
+  testWidgets('restricted detail from ID is not recorded', (t) async {
+    final history = PixivHistory();
+    final src = _FixtureSource()..restrictedDetail = true;
+    await start(t, src, history: history);
+    await t.enterText(find.byType(TextField), work.id);
+    await t.testTextInput.receiveAction(TextInputAction.done);
+    await t.pumpAndSettle();
+    expect(src.pageRequests, [work.id]);
+    expect(history.entries, isEmpty);
+  });
+
+  testWidgets('clear hidden visits', (t) async {
+    final history = PixivHistory();
+    await history.record(work, 2);
+    final prefs = SearchPreferences()..blocked.add('示例标签');
+    await start(t, _FixtureSource(), history: history, prefs: prefs);
+    for (final label in ['最近浏览', '清空最近浏览']) {
+      await t.tap(find.byTooltip(label).hitTestable().first);
+      await t.pumpAndSettle();
+    }
+    await t.tap(find.text('清空'));
+    await t.pumpAndSettle();
+    expect(history.entries, isEmpty);
+  });
+
+  testWidgets('expired bookmark updates header', (t) async {
+    await start(t, _ExpiredBookmark()..loginState = PixivLoginStatus.signedIn);
+    await t.tap(find.byTooltip('管理收藏').hitTestable().first);
+    await t.pumpAndSettle();
+    await t.tap(find.text('关闭').hitTestable().first);
+    await t.pumpAndSettle();
+    expect(find.text('已登录 Pixiv'), findsNothing);
+    expect(find.text('重新登录 Pixiv'), findsWidgets);
+  });
+
+  for (final label in ['示例作者', '示例标签', '相似作品']) {
+    testWidgets('private ranking extends to $label', (t) async {
+      final src = _FixtureSource()..loginState = PixivLoginStatus.signedIn;
+      final history = PixivHistory();
+      src.feedResponse = (q, p) => (works: [work], more: false);
+      await start(t, src, history: history);
+      await _chooseRanking(t, 'R-18 日榜');
+      Future<void> open() async {
+        await t.tap(
+          find.byKey(const ValueKey('work-hit-12345')).hitTestable().first,
+        );
+        await t.pump(kDoubleTapTimeout);
+        await t.pumpAndSettle();
+        await t.tap(find.text('打开大图').hitTestable().first);
+        await t.pumpAndSettle();
+      }
+
+      await open();
+      await t.tap(find.textContaining(label).hitTestable().first);
+      await t.pumpAndSettle();
+      await open();
+      expect(history.entries, isEmpty);
+    });
+  }
+  testWidgets('cancel leaves expired jobs paused until successful login', (
+    t,
+  ) async {
+    final src = _FixtureSource()
+      ..loginState = PixivLoginStatus.signedIn
+      ..downloadAttempt = Completer<String>();
+    final queue = DownloadQueue(src);
+    t.view.physicalSize = const Size(1240, 750);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.resetPhysicalSize);
+    addTearDown(t.view.resetDevicePixelRatio);
+    await t.pumpWidget(
+      PixureApp(
+        source: src,
+        localLibrary: src,
+        layouts: GalleryLayouts(),
+        downloads: queue,
+      ),
+    );
+    await t.pumpAndSettle();
+    queue.add(work, null, 0);
+    queue.add(work, null, 1);
+    await t.pump();
+    src.downloadAttempt!.completeError(
+      const PixivException('expired', code: 'login_required'),
+    );
+    await t.pumpAndSettle();
+    await t.tap(find.text('验证账号并继续').hitTestable().first);
+    await t.pumpAndSettle();
+    expect(src.downloadPages, [0]);
+    expect(queue.tasks.every((e) => e.state == DownloadState.paused), isTrue);
+    src.downloadAttempt = null;
+    src.nextLoginState = PixivLoginStatus.signedIn;
+    await t.pump(const Duration(seconds: 5));
+    await t.pumpAndSettle();
+    await t.tap(find.text('验证账号并继续').hitTestable().first);
+    await t.pumpAndSettle();
+    expect(src.downloadPages, [0, 0, 1]);
+    expect(queue.tasks.every((e) => e.state == DownloadState.saved), isTrue);
+  });
+
+  testWidgets('queue pauses once and checks owner before continuing', (
+    t,
+  ) async {
+    final src = _FixtureSource()..downloadAttempt = Completer<String>();
+    final queue = DownloadQueue(src)..signedIn = true;
+    var prompts = 0;
+    queue.onLoginRequired = () {
+      prompts++;
+    };
+    queue.add(work, null, 0);
+    queue.add(work, null, 1);
+    await t.pump();
+    src.downloadAttempt!.completeError(
+      const PixivException('expired', code: 'login_required'),
+    );
+    await t.pumpAndSettle();
+    expect(src.downloadPages, [0]);
+    expect(prompts, 1);
+    expect(queue.tasks.every((task) => task.needsLogin), isTrue);
+    expect(queue.resumeAccount('999'), isFalse);
+    await t.pumpAndSettle();
+    expect(src.downloadPages, [0]);
+    src.downloadAttempt = null;
+    expect(queue.resumeAccount('302'), isTrue);
+    await t.pumpAndSettle();
+    expect(src.downloadPages, [0, 0, 1]);
+    queue.dispose();
+  });
   testWidgets(
     'Original, zoom reset and continuous reading preserve page and download target',
     (tester) async {

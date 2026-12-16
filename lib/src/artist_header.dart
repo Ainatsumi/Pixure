@@ -11,6 +11,7 @@ class ArtistHeader extends StatefulWidget {
     required this.change,
     required this.source,
     required this.onLogin,
+    required this.onExpired,
     required this.onOwnerRead,
     required this.onChanged,
     required this.avatar,
@@ -19,6 +20,7 @@ class ArtistHeader extends StatefulWidget {
   final String id;
   final ArtistProfile? change;
   final PixivSource source;
+  final VoidCallback onExpired;
   final Future<bool> Function() onLogin;
   final ValueChanged<ArtistProfile> onChanged;
   final ValueChanged<String?> onOwnerRead;
@@ -67,6 +69,7 @@ class _ArtistHeaderState extends State<ArtistHeader> {
       if (mounted && !write) widget.onOwnerRead(result.owner);
       if (mounted) setState(() => profile = result);
     } catch (e) {
+      if (mounted && e is PixivException && e.requiresLogin) widget.onExpired();
       if (mounted) setState(() => error = e);
     } finally {
       if (mounted) setState(() => busy = false);

@@ -25,6 +25,28 @@ class GalleryImage extends StatefulWidget {
 
 class _GalleryImageState extends State<GalleryImage> {
   late Future<String> _path;
+  bool _retried = false;
+
+  void _reload() {
+    final picture = widget.picture;
+    final width = widget.decodeWidth;
+    final old = _path;
+    setState(() {
+      _path = () async {
+        if (picture.refresh == null) return picture.load();
+        String path;
+        try {
+          path = await old;
+        } catch (_) {
+          return picture.load();
+        }
+        final file = FileImage(File(path));
+        await ResizeImage.resizeIfNeeded(width, null, file).evict();
+        if (width != null) await file.evict();
+        return picture.refresh!();
+      }();
+    });
+  }
 
   @override
   void initState() {
@@ -36,6 +58,7 @@ class _GalleryImageState extends State<GalleryImage> {
   void didUpdateWidget(GalleryImage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.picture.key != widget.picture.key) {
+      _retried = false;
       _path = widget.picture.load();
     }
   }
@@ -50,11 +73,22 @@ class _GalleryImageState extends State<GalleryImage> {
             snapshot.hasData) {
           return Image.file(
             File(snapshot.requireData),
+            key: ObjectKey(_path),
             width: double.infinity,
             height: double.infinity,
             fit: widget.fit,
             cacheWidth: widget.decodeWidth,
-            errorBuilder: (context, error, _) => _fallback(palette, error),
+            errorBuilder: (context, error, _) {
+              if (!_retried && widget.picture.refresh != null) {
+                _retried = true;
+                final failed = _path;
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted && identical(failed, _path)) _reload();
+                });
+                return const SizedBox.shrink();
+              }
+              return _fallback(palette, error);
+            },
           );
         }
         if (snapshot.hasError) return _fallback(palette, snapshot.error);
@@ -80,15 +114,15 @@ class _GalleryImageState extends State<GalleryImage> {
                       error is PixivException ? error.message : '图片无法显示',
                       textAlign: TextAlign.center,
                     ),
-                    TextButton(
-                      onPressed: () =>
-                          setState(() => _path = widget.picture.load()),
-                      child: const Text('重试'),
-                    ),
+                    TextButton(onPressed: _reload, child: const Text('重试')),
                   ],
                 ),
               )
-            : const Icon(Icons.broken_image_outlined, size: 24),
+            : IconButton(
+                tooltip: '重新加载图片',
+                onPressed: _reload,
+                icon: const Icon(Icons.refresh_rounded),
+              ),
       ),
     );
   }

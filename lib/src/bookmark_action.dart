@@ -9,6 +9,7 @@ class BookmarkAction extends StatefulWidget {
     required this.work,
     required this.source,
     required this.onLogin,
+    required this.onExpired,
     required this.onChanged,
     this.onRead,
     super.key,
@@ -17,6 +18,7 @@ class BookmarkAction extends StatefulWidget {
   final ValueChanged<PixivBookmark>? onRead;
   final PixivWork work;
   final PixivSource source;
+  final VoidCallback onExpired;
   final Future<bool> Function() onLogin;
   final void Function(PixivBookmark before, PixivBookmark after) onChanged;
 
@@ -69,6 +71,9 @@ class _BookmarkActionState extends State<BookmarkAction> {
     try {
       await operation();
     } catch (error) {
+      if (mounted && error is PixivException && error.requiresLogin) {
+        widget.onExpired();
+      }
       if (!mounted) return;
       setState(() => _error = error);
     } finally {
