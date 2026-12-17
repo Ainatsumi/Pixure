@@ -4,6 +4,14 @@ import 'operation_cancellation.dart';
 typedef Json = Map<String, dynamic>;
 typedef PixivImageRef = ({String url, String fallback});
 
+abstract interface class UgoiraSource {
+  Future<({String path, List<int> delays})> animation(
+    String id,
+    OperationCancellation cancellation, {
+    bool refresh = false,
+  });
+}
+
 class PixivWork extends GalleryEntry {
   const PixivWork({
     required this.id,
@@ -15,6 +23,7 @@ class PixivWork extends GalleryEntry {
     required this.cover,
     this.bookmarked,
     this.restricted = false,
+    this.animated = false,
     this.authorId = '',
     this.tags = const [],
     this.thumbnailUrl = '',
@@ -27,6 +36,7 @@ class PixivWork extends GalleryEntry {
       id: json['id'] as String,
       title: json['title'] as String,
       author: json['author'] as String,
+      animated: json['animated'] == true,
       restricted: json['restricted'] == true,
       bookmarked: json['bookmarked'] as bool?,
       authorId: json['authorId'] as String? ?? '',
@@ -50,6 +60,7 @@ class PixivWork extends GalleryEntry {
   final String author;
   final bool? bookmarked;
   final bool restricted;
+  final bool animated;
   bool get privateWork =>
       restricted ||
       tags.any((tag) => const {'R-18', 'R-18G'}.contains(tag.toUpperCase()));
@@ -76,6 +87,7 @@ class PixivWork extends GalleryEntry {
     'pageCount': pageCount,
     'cover': {'url': cover.url, 'fallback': cover.fallback},
     'thumbnail': thumbnailUrl,
+    if (animated) 'animated': true,
     'tags': tags,
   };
 
@@ -174,6 +186,7 @@ enum PixivFeedKind {
   original('原创榜'),
   male('男性向'),
   female('女性向'),
+  ugoira('动图日榜'),
   dailyR18('R-18 日榜', 'daily_r18'),
   weeklyR18('R-18 周榜', 'weekly_r18'),
   maleR18('R-18 男性向', 'male_r18'),

@@ -18,6 +18,7 @@ class _CacheSettingsState extends State<CacheSettings> {
     'pixiv': '在线预览（含旧缓存）',
     'original': '原图预览',
     'local': '本地图库预览',
+    'ugoira': '动图预览',
   };
 
   PreviewCacheState? _cache;

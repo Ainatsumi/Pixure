@@ -38,6 +38,7 @@ def serialize(item: PixivItem) -> dict:
         "authorId": item.author_id,
         "tags": item.tags,
         "restricted": item.restricted,
+        "animated": item.animated,
         "width": item.width or 0,
         "height": item.height or 0,
         "pageCount": item.page_count,
@@ -251,6 +252,11 @@ class Bridge:
             if operation == "detail":
                 return {"work": serialize(self.gallery.artwork(item.work_id, cancel)), "pages": pages}
             return pages
+        if operation == "ugoira":
+            from image_organizer.core.ugoira import prepare
+            work = artwork_id(request["work"])
+            metadata = self.gallery._artwork(work, cancel).animation
+            return prepare(self.preview_cache, work, metadata, cancel, request.get("refresh") is True)
         if operation == "image":
             url = _image_url(request.get("url"))
             if not url:
@@ -312,7 +318,7 @@ def main() -> None:
                     bridge.execute(request)
                 else:
                     cancellable = operation in (
-                        "download", "localScan", "localPreview", "image", "searchTags", "artwork", "detail", "works",
+                        "download", "localScan", "localPreview", "image", "searchTags", "artwork", "detail", "works", "ugoira",
                     )
                     cancel = bridge.register(request["id"]) if cancellable else None
                     full_local = operation == "localPreview" and request.get("maxEdge") is None
@@ -324,7 +330,7 @@ def main() -> None:
                         continue
                     worker = {
                         "localPreview": local_images, "localScan": local, "download": downloads,
-                        "searchTags": suggestions, "cacheStats": settings,
+                        "searchTags": suggestions, "ugoira": local_images, "cacheStats": settings,
                         "cacheLimit": settings, "cacheClear": settings,
                     }.get(operation, session)
                     worker.submit(bridge.execute, request, cancel)

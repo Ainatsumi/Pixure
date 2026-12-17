@@ -14,6 +14,7 @@ class PythonPixiv
         PixivSource,
         LocalLibrary,
         PreviewCacheSource,
+        UgoiraSource,
         RuntimeDiagnosticsSource {
   PythonPixiv({BridgeRuntime? runtime}) : _runtime = runtime ?? BridgeRuntime();
 
@@ -273,6 +274,23 @@ class PythonPixiv
       },
     ) as Json,
   );
+
+  @override
+  Future<({String path, List<int> delays})> animation(
+    String id,
+    OperationCancellation cancellation, {
+    bool refresh = false,
+  }) async {
+    final data = await _request(
+      'ugoira',
+      arguments: {'work': id, 'refresh': refresh},
+      cancellation: cancellation,
+    ) as Json;
+    return (
+      path: data['path'] as String,
+      delays: (data['delays'] as List).cast<int>(),
+    );
+  }
 
   @override
   Future<String> accountId() async => await _request('accountId') as String;

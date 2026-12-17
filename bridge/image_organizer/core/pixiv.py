@@ -156,6 +156,7 @@ class _Artwork:
     tags: tuple[str, ...]
     pages: list[_Page]
     restricted: bool = False
+    animation: dict | None = None
 
 
 def artwork_id(value: str) -> str:
@@ -221,17 +222,19 @@ def _read_artwork(profile: Path, work: str, cancel) -> _Artwork:
                     }};
                     const detail = await read({endpoint});
                     if (!detail.body) return detail;
-                    if (detail.body.illustType === 2) return {{animated: true}};
-                    const listed = await read({endpoint} + "/pages");
-                    if (!Array.isArray(listed.body)) return listed;
+                    const animated = Number(detail.body.illustType) === 2;
+                    const media = await read({endpoint} + (animated ? "/ugoira_meta" : "/pages"));
+                    if (!media.body) return media;
+                    const pages = animated ? [detail.body] : media.body;
                     return {{
-                        count: detail.body.pageCount,
+                        animation: animated ? media.body : null,
+                        count: animated ? 1 : detail.body.pageCount,
                         title: detail.body.title,
                         restricted: detail.body.xRestrict !== 0,
                         author: detail.body.userName,
                         authorId: detail.body.userId,
                         tags: (detail.body.tags?.tags ?? []).map(item => item.tag),
-                        pages: listed.body.map(page => ({{
+                        pages: pages.map(page => ({{
                             url: page.urls?.original, preview: page.urls?.regular,
                             thumbnail: page.urls?.small ?? page.urls?.thumb_mini,
                             width: page.width, height: page.height
@@ -245,8 +248,6 @@ def _read_artwork(profile: Path, work: str, cancel) -> _Artwork:
         record("networkMs", network)
     if not isinstance(result, dict) or result.get("network"):
         raise OSError("读取 Pixiv 作品超时或连接中断。")
-    if result.get("animated"):
-        raise ValueError("目前支持静态插画，所选作品是动图。")
     if result.get("status") == 429:
         raise OSError("Pixiv 请求过于频繁，请稍后手动重试。")
     if result.get("status") == 401 or is_login_page(result.get("redirect")):
@@ -263,14 +264,28 @@ def _read_artwork(profile: Path, work: str, cancel) -> _Artwork:
     title, author = result.get("title"), result.get("author")
     author_id = str(result.get("authorId") or "")
     tags = result.get("tags")
+    animation = result.get("animation")
+    if animation is not None:
+        from .ugoira import validate
+        validate(animation, work)
+        cover = pages[0]
+        preview = cover.get("preview") or cover.get("thumbnail") or ""
+        parsed = urlsplit(preview)
+        if parsed.scheme != "https" or parsed.netloc != "i.pximg.net":
+            raise OSError("动图封面地址无效。")
+        frames = [_Page(preview, "", int(cover["width"]), int(cover["height"]),
+                        preview, cover.get("thumbnail") or "")]
+    else:
+        frames = [_original_page(page, work, index) for index, page in enumerate(pages)]
     return _Artwork(
+        animation=animation,
         restricted=result.get("restricted", True),
         title=title if isinstance(title, str) and title else work,
         author=author if isinstance(author, str) else "",
         author_id=author_id if re.fullmatch(_ID, author_id) else "",
         tags=tuple(dict.fromkeys(tag for tag in tags if isinstance(tag, str) and tag.strip()))
         if isinstance(tags, list) else (),
-        pages=[_original_page(page, work, index) for index, page in enumerate(pages)],
+        pages=frames,
     )
 
 

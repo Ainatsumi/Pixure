@@ -27,7 +27,7 @@ from .pixiv import (
 
 _ILLUSTRATION_RANKS = {"daily", "weekly", "monthly", "rookie", "daily_r18", "weekly_r18"}
 _COMBINED_RANKS = {"original", "male", "female", "male_r18", "female_r18"}
-RANKING_MODES = _ILLUSTRATION_RANKS | _COMBINED_RANKS
+RANKING_MODES = _ILLUSTRATION_RANKS | _COMBINED_RANKS | {"ugoira"}
 _SEARCH_TYPES = {
     "illustrations": ("illustrations", "illust", "illust"),
     "manga": ("manga", "manga", "manga"),
@@ -83,6 +83,7 @@ class PixivItem(ImageItem):
     author_id: str = ""
     tags: tuple[str, ...] = ()
     restricted: bool = False
+    animated: bool = False
     page_count: int = 1
     image_url: str = ""
     fallback_url: str = ""
@@ -259,11 +260,15 @@ class PixivGallery:
                 if restricted:
                     self._own_user(browser)
                 content = "all" if kind in _COMBINED_RANKS else "illust"
-                params = urlencode({"mode": kind, "content": content, "p": page, "format": "json"})
+                mode = kind
+                if kind == "ugoira":
+                    mode, content = "daily", "ugoira"
+                params = urlencode({"mode": mode, "content": content, "p": page, "format": "json"})
                 result = self._list_json(browser, f"/ranking.php?{params}",
                                          fresh=restricted, restricted_ranking=restricted)
                 rows = result.get("contents")
-                if result.get("mode") != kind or not isinstance(rows, list):
+                if (result.get("mode") != mode or not isinstance(rows, list)
+                        or (kind == "ugoira" and result.get("content") != content)):
                     raise OSError("Pixiv 返回的榜单与所选类型不符，请重试。")
                 more = bool(result.get("next"))
         return self._list_items(rows), more
@@ -564,7 +569,7 @@ class PixivGallery:
             cover = _image_url(row.get("url"))
             if not work.isascii() or not work.isdecimal() or not cover:
                 continue
-            if row.get("isMasked") or row.get("is_masked") or str(row.get("illustType", row.get("illust_type"))) == "2":
+            if row.get("isMasked") or row.get("is_masked"):
                 continue
             thumbnail = _cover_url(cover)
             stamp = row.get("createDate") or row.get("illust_upload_timestamp") or ""
@@ -574,6 +579,7 @@ class PixivGallery:
                 date = 0
             items.append(PixivItem(
                 path=self._cache_path(thumbnail), work_id=work, title=row.get("title") or work,
+                animated=str(row.get("illustType", row.get("illust_type"))) == "2",
                 restricted=str(row.get("xRestrict", row.get("x_restrict", 0))) != "0",
                 tags=tuple(tag for tag in (row.get("tags") or []) if isinstance(tag, str)),
                 bookmarked=isinstance(row["bookmarkData"], dict) if "bookmarkData" in row else None,
@@ -663,26 +669,31 @@ class PixivGallery:
         return PixivItem(
             path=self._cache_path(url), work_id=work, title=artwork.title,
             author=artwork.author, author_id=artwork.author_id, tags=artwork.tags, restricted=artwork.restricted,
-            page_count=len(artwork.pages),
+            page_count=len(artwork.pages), animated=artwork.animation is not None,
             image_url=url, width=cover.width, height=cover.height,
         )
 
     def pages(self, item, cancel=None):
         work = artwork_id(item.work_id)
-        pages = self._artwork(work, cancel).pages
+        artwork = self._artwork(work, cancel)
+        animated = getattr(artwork, "animation", None) is not None
+        pages = artwork.pages
         items = []
         for index, page in enumerate(pages):
             url = _image_url(page.preview) or page.url
             items.append(PixivItem(
                 path=self._cache_path(url), work_id=work, title=item.name, author=item.author,
                 width=page.width, height=page.height, image_url=url,
-                thumbnail_url=_image_url(page.thumbnail), original_url=page.url, page_index=index,
+                thumbnail_url=_image_url(page.thumbnail), original_url="" if animated else page.url, page_index=index, animated=animated,
             ))
         return items
 
     def download(self, reference, destination, progress, cancel, *, page_index=None, save_copy=False):
         work = artwork_id(reference)
         progress(0, 0, f"正在读取 Pixiv 作品 {work}…")
-        pages = self._artwork(work, cancel).pages
+        artwork = self._artwork(work, cancel)
+        if getattr(artwork, "animation", None) is not None:
+            raise ValueError("动图仅支持播放，暂不提供原图下载。")
+        pages = artwork.pages
         return download_work(work, destination, self.profile, progress, cancel,
                              page_index=page_index, pages=pages, save_copy=save_copy)

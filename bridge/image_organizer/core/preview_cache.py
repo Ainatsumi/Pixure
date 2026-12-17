@@ -18,6 +18,7 @@ MAX_LIMIT = 8 * 1024 * MIB
 _LAYOUT = {
     "pixiv": ("pixiv", re.compile(r"[0-9a-f]{64}")),
     "original": ("pixiv-original", re.compile(r"[0-9a-f]{64}")),
+    "ugoira": ("ugoira", re.compile(r"[0-9a-f]{64}")),
     "local": ("flutter-local", re.compile(r"[0-9a-f]{64}\.png")),
 }
 _REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)

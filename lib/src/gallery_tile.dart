@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'gallery_entry.dart';
 import 'gallery_image.dart';
+import 'pixiv_source.dart';
 
 class GalleryTile extends StatefulWidget {
   const GalleryTile({
@@ -35,6 +36,7 @@ class _GalleryTileState extends State<GalleryTile> {
   @override
   Widget build(BuildContext context) {
     final w = widget.work;
+    final animated = w is PixivWork && w.animated;
     final palette = Theme.of(context).colorScheme;
     final last = widget.lastPage;
     final actions = widget.onBookmark != null;
@@ -77,7 +79,7 @@ class _GalleryTileState extends State<GalleryTile> {
                     decodeWidth: 500,
                   ),
                 ),
-                if (w.pageCount > 1)
+                if (animated || w.pageCount > 1)
                   Positioned(
                     top: 9,
                     right: 9,
@@ -93,14 +95,18 @@ class _GalleryTileState extends State<GalleryTile> {
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          const Icon(
-                            Icons.layers_outlined,
+                          Icon(
+                            animated
+                                ? Icons.play_arrow_rounded
+                                : Icons.layers_outlined,
                             size: 13,
                             color: Colors.white,
                           ),
                           const SizedBox(width: 4),
                           Text(
-                            last == null
+                            animated
+                                ? '动图'
+                                : last == null
                                 ? '${w.pageCount} 页'
                                 : '续看 ${last + 1} / ${w.pageCount}',
                             style: const TextStyle(
@@ -214,7 +220,7 @@ class _GalleryTileState extends State<GalleryTile> {
                           : Colors.white,
                     ),
                   ),
-                if (actions && hover)
+                if (actions && hover && !animated)
                   Positioned(
                     left: 9,
                     top: 9,

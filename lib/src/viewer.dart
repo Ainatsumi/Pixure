@@ -8,6 +8,7 @@ import 'gallery_entry.dart';
 import 'gallery_image.dart';
 import 'manga_reader.dart';
 import 'pixiv_source.dart';
+import 'ugoira_player.dart';
 
 typedef ArtworkViewContent = ({
   PixivWork? details,
@@ -26,6 +27,7 @@ class ArtworkViewer extends StatefulWidget {
     required this.loadPages,
     required this.buildAction,
     required this.status,
+    this.animationSource,
     this.resumePage,
     this.showInfo = true,
     this.onViewed,
@@ -36,6 +38,7 @@ class ArtworkViewer extends StatefulWidget {
   });
 
   final GalleryEntry work;
+  final UgoiraSource? animationSource;
   final Future<ArtworkViewContent> Function() loadPages;
   final Widget Function(int page, int count) buildAction;
   final Widget status;
@@ -56,6 +59,7 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
   final _zoom = TransformationController();
   final _keyboard = FocusNode(debugLabel: 'Artwork viewer');
   bool _continuous = false;
+  final _animation = GlobalKey<UgoiraPlayerState>();
   bool _original = false;
   ArtworkViewContent? _content;
   late final ScrollController _thumbnails;
@@ -474,6 +478,9 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
                 : widget.work.subtitle;
             return CallbackShortcuts(
               bindings: {
+                if (details?.animated == true)
+                  const SingleActivator(LogicalKeyboardKey.space): () =>
+                      _animation.currentState?.toggle(),
                 if (!_continuous)
                   const SingleActivator(LogicalKeyboardKey.digit0): _resetZoom,
                 if (!_continuous && _nativeAvailable)
@@ -627,7 +634,15 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
                             children: [
                               Expanded(
                                 child: pages.isNotEmpty
-                                    ? _continuous
+                                    ? details != null && details.animated
+                                          ? UgoiraPlayer(
+                                              key: _animation,
+                                              source: widget.animationSource,
+                                              id: details.id,
+                                              zoom: _zoom,
+                                              immersive: _immersive,
+                                            )
+                                          : _continuous
                                           ? MangaReader(
                                               key: _reader,
                                               pages: pages,
@@ -704,29 +719,36 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
                               alignment: WrapAlignment.center,
                               crossAxisAlignment: WrapCrossAlignment.center,
                               children: [
-                                IconButton(
-                                  onPressed: _page > 0
-                                      ? () => _step(-1, pages.length)
-                                      : null,
-                                  tooltip: '上一页',
-                                  icon: const Icon(Icons.chevron_left_rounded),
-                                ),
-                                _pageIndicator(
-                                  snapshot.requireData.dimensions[_page],
-                                  pages.length,
-                                  compact,
-                                ),
-                                IconButton(
-                                  onPressed: _page < pages.length - 1
-                                      ? () => _step(1, pages.length)
-                                      : null,
-                                  tooltip: '下一页',
-                                  icon: const Icon(Icons.chevron_right_rounded),
-                                ),
+                                if (details?.animated != true) ...[
+                                  IconButton(
+                                    onPressed: _page > 0
+                                        ? () => _step(-1, pages.length)
+                                        : null,
+                                    tooltip: '上一页',
+                                    icon: const Icon(
+                                      Icons.chevron_left_rounded,
+                                    ),
+                                  ),
+                                  _pageIndicator(
+                                    snapshot.requireData.dimensions[_page],
+                                    pages.length,
+                                    compact,
+                                  ),
+                                  IconButton(
+                                    onPressed: _page < pages.length - 1
+                                        ? () => _step(1, pages.length)
+                                        : null,
+                                    tooltip: '下一页',
+                                    icon: const Icon(
+                                      Icons.chevron_right_rounded,
+                                    ),
+                                  ),
+                                ],
                                 if (details != null &&
                                     widget.bookmarkAction != null)
                                   widget.bookmarkAction!(details),
-                                if (widget.work is PixivWork)
+                                if (widget.work is PixivWork &&
+                                    details?.animated != true)
                                   widget.buildAction(_page, pages.length),
                               ],
                             ),

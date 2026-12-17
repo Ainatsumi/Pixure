@@ -1148,6 +1148,13 @@ class _GalleryHomeState extends State<GalleryHome> {
       );
     }
     final work = entry as PixivWork;
+    if (work.animated) {
+      return FilledButton.icon(
+        onPressed: () => _open(work),
+        icon: const Icon(Icons.play_arrow_rounded),
+        label: const Text('播放动图'),
+      );
+    }
     return ListenableBuilder(
       listenable: Listenable.merge([_session, _session.download]),
       builder: (context, _) {
@@ -1208,6 +1215,9 @@ class _GalleryHomeState extends State<GalleryHome> {
     final route = MaterialPageRoute<void>(
       settings: RouteSettings(arguments: work),
       builder: (context) => ArtworkViewer(
+        animationSource: widget.source is UgoiraSource
+            ? widget.source as UgoiraSource
+            : null,
         work: work,
         resumePage: (details) =>
             privateViewer ? 0 : _session.history.lastPage(details.id) ?? 0,
@@ -1585,7 +1595,7 @@ class _GalleryHomeState extends State<GalleryHome> {
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
       items: [
         const PopupMenuItem(value: 'view', child: Text('打开大图')),
-        if (work is PixivWork)
+        if (work is PixivWork && !work.animated)
           PopupMenuItem(
             value: 'download',
             enabled: _canDownload,
@@ -2444,7 +2454,7 @@ class _GalleryHomeState extends State<GalleryHome> {
       onOpen: () => _open(work),
       onMenu: (position) => _workMenu(work, position),
       onBookmark: work is PixivWork ? () => _bookmarkPopup(work) : null,
-      onDownload: work is PixivWork && _canDownload
+      onDownload: work is PixivWork && !work.animated && _canDownload
           ? () => _download(work)
           : null,
     );
