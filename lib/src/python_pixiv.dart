@@ -12,6 +12,7 @@ import 'pixiv_source.dart';
 class PythonPixiv
     implements
         PixivSource,
+        AccountSwitcher,
         LocalLibrary,
         PreviewCacheSource,
         UgoiraSource,
@@ -91,6 +92,10 @@ class PythonPixiv
   @override
   Future<PixivLoginStatus> login() async =>
       PixivLoginStatus.fromWire(await _request('login', timeout: null));
+
+  @override
+  Future<PixivLoginStatus> switchAccount() async =>
+      PixivLoginStatus.fromWire(await _request('switchAccount', timeout: null));
 
   ArtistProfile _profile(Json data) => (
     artist: PixivArtist.fromJson(data),

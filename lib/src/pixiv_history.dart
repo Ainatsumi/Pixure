@@ -3,12 +3,15 @@ import 'dart:io';
 
 import 'app_storage.dart';
 import 'pixiv_source.dart';
+import 'personal_library.dart';
 
 typedef PixivVisit = ({PixivWork work, int page});
 
 class PixivHistory {
   PixivHistory() : _file = null;
   PixivHistory._persistent(this._file);
+
+  PersonalLibrary library = PersonalLibrary();
 
   static const _limit = 100;
   static final _workId = RegExp(r'^[1-9][0-9]{0,15}$');
@@ -21,6 +24,11 @@ class PixivHistory {
   static Future<PixivHistory> load({File? file}) async {
     final storage = file ?? appStateFile('pixiv-history.json');
     final history = PixivHistory._persistent(storage);
+    history.library = await PersonalLibrary.load(
+      file == null
+          ? appStateFile('personal.json')
+          : File('${storage.path}.personal'),
+    );
     try {
       final data = jsonDecode(await storage.readAsString());
       if (data is List) {

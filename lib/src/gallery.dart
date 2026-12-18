@@ -24,6 +24,8 @@ import 'local_library.dart';
 import 'operation_cancellation.dart';
 import 'preview_cache.dart';
 import 'pixiv_history.dart';
+import 'personal_center.dart';
+import 'personal_library.dart';
 import 'pixiv_source.dart';
 import 'pixiv_search_field.dart';
 import 'search_filters.dart';
@@ -153,6 +155,7 @@ class _GalleryHomeState extends State<GalleryHome> {
   bool get _related => widget._discovery != null;
   bool get _loggingIn => _session.loggingIn;
   bool get _canDownload => !_loggingIn;
+  PersonalLibrary get _library => _session.history.library;
   DownloadQueue get _queue => _session.download;
   String get _loginLabel {
     if (_session.loggingIn) return '等待登录';
@@ -522,6 +525,9 @@ class _GalleryHomeState extends State<GalleryHome> {
       if (personal != null || feed.kind.isAgeRestricted) {
         _session.update(() {
           if (personal != null) {
+            if (_library.owner != personal.owner) {
+              _library.select(personal.owner);
+            }
             _queue.account = personal.owner;
             _session.personalOwner = personal.owner;
             _session.personalVerified = true;
@@ -659,7 +665,7 @@ class _GalleryHomeState extends State<GalleryHome> {
       builder: (context) => AlertDialog(
         title: const Text('清空最近浏览？'),
         content: const Text(
-          '清除本机所有 Pixiv 账号共用的浏览记录和续看页码，包括已屏蔽作品。搜索记录、图片缓存和下载文件会保留。',
+          '清除本机所有账号的浏览记录、统计和续看页码，包括已屏蔽作品。保留稍后再看列表、搜索记录、图片缓存和下载文件。',
         ),
         actions: [
           TextButton(
@@ -675,7 +681,10 @@ class _GalleryHomeState extends State<GalleryHome> {
     );
     if (!mounted || clear != true) return;
     setState(() => _clearingHistory = true);
-    final saving = _session.history.clear();
+    final saving = Future.wait([
+      _session.history.clear(),
+      _library.clearActivity(),
+    ]);
     _session.update(() {});
     try {
       await saving;
@@ -687,8 +696,12 @@ class _GalleryHomeState extends State<GalleryHome> {
     }
   }
 
-  Future<void> _recordVisit(PixivWork work, int page) async {
-    final saved = _session.history.record(work, page);
+  Future<void> _recordVisit(PixivWork work, int page, bool opened) async {
+    if (work.privateWork || _session.privateBrowsing) return;
+    final saved = Future.wait([
+      _session.history.record(work, page),
+      _library.viewed(work, page, opened: opened),
+    ]);
     _session.update(() {});
     try {
       await saved;
@@ -710,9 +723,9 @@ class _GalleryHomeState extends State<GalleryHome> {
     }
   }
 
-  Future<void> _loginFromMenu() async {
+  Future<void> _loginFromMenu({bool switchAccount = false}) async {
     final feed = _feed;
-    if (await _openLogin() &&
+    if (await _openLogin(switchAccount: switchAccount) &&
         mounted &&
         !_isLocal &&
         feed.kind.needsAccount &&
@@ -873,13 +886,22 @@ class _GalleryHomeState extends State<GalleryHome> {
       // A failed check leaves the status unknown.
     }
     if (request == _session.loginCheckId) {
+      if (status == PixivLoginStatus.signedIn) {
+        _library.identify(widget.source);
+      } else {
+        _library.select(status == PixivLoginStatus.signedOut ? 'guest' : null);
+      }
       _queue.signedIn = status == PixivLoginStatus.signedIn;
-      _session.update(() => _session.loginStatus = status);
+      _session.update(() {
+        _session.loginStatus = status;
+        if (status == PixivLoginStatus.signedIn) _session.loginRequired = false;
+      });
     }
   }
 
   void _requireLogin() {
     if (_session.loginRequired) return;
+    _library.select(null);
     _queue.pauseForLogin();
     _session.update(() {
       _session.knownBookmarks.clear();
@@ -890,17 +912,31 @@ class _GalleryHomeState extends State<GalleryHome> {
     });
   }
 
-  Future<bool> _openLogin() async {
+  Future<bool> _openLogin({bool switchAccount = false}) async {
     if (_loggingIn) return false;
+    _library.select(null);
     _session.update(() {
       _session.knownBookmarks.clear();
       _session.loginCheckId++;
       _session.loggingIn = true;
       _session.personalVerified = false;
     });
-    _notice('请在 Edge 登录 Pixiv。登录成功后会自动返回，关窗可取消。');
+    final source = widget.source;
+    final switching = switchAccount && source is AccountSwitcher;
+    _notice(
+      switching
+          ? '请在 Edge 中切换 Pixiv 账号，完成后关闭登录窗口。'
+          : '请在 Edge 登录 Pixiv。登录成功后会自动返回，关窗可取消。',
+    );
     try {
-      final status = await widget.source.login();
+      final status = switching
+          ? await (source as AccountSwitcher).switchAccount()
+          : await source.login();
+      if (status == PixivLoginStatus.signedIn) {
+        _library.identify(widget.source);
+      } else {
+        _library.select(status == PixivLoginStatus.signedOut ? 'guest' : null);
+      }
       _queue.signedIn = status == PixivLoginStatus.signedIn;
       _queue.account = null;
       _session.update(() {
@@ -1206,7 +1242,8 @@ class _GalleryHomeState extends State<GalleryHome> {
     );
   }
 
-  void _open(GalleryEntry work, {bool select = true}) {
+  void _open(GalleryEntry work, {bool select = true, int? savedPage}) {
+    var opened = true;
     _searchFocus.unfocus();
     _cancelArtworkLookup();
     if (select) _select(work);
@@ -1219,10 +1256,15 @@ class _GalleryHomeState extends State<GalleryHome> {
             ? widget.source as UgoiraSource
             : null,
         work: work,
-        resumePage: (details) =>
-            privateViewer ? 0 : _session.history.lastPage(details.id) ?? 0,
+        resumePage: (details) => privateViewer
+            ? 0
+            : savedPage ??
+                  _library.current?.later[details.id]?.page ??
+                  _session.history.lastPage(details.id) ??
+                  0,
         onViewed: (details, page) {
-          if (!privateViewer) unawaited(_recordVisit(details, page));
+          if (!privateViewer) unawaited(_recordVisit(details, page, opened));
+          opened = false;
         },
         loadPages: () async {
           if (work is PixivWork) {
@@ -1274,6 +1316,24 @@ class _GalleryHomeState extends State<GalleryHome> {
         },
         buildAction: (page, count) =>
             _entryAction(work, pageIndex: page, pageCount: count),
+        laterAction: (details, page) => privateViewer
+            ? const SizedBox.shrink()
+            : ListenableBuilder(
+                listenable: _library,
+                builder: (context, _) {
+                  final saved =
+                      _library.current?.later.containsKey(details.id) == true;
+                  return IconButton(
+                    tooltip: saved ? '移出稍后再看' : '加入稍后再看',
+                    onPressed: _library.current == null || _library.unreadable
+                        ? null
+                        : () => _toggleLater(details, page),
+                    isSelected: saved,
+                    selectedIcon: const Icon(Icons.watch_later_rounded),
+                    icon: const Icon(Icons.watch_later_outlined),
+                  );
+                },
+              ),
         bookmarkAction: work is PixivWork
             ? (details) => _bookmarkControl(details)
             : null,
@@ -1338,6 +1398,62 @@ class _GalleryHomeState extends State<GalleryHome> {
     }
   }
 
+  Future<void> _toggleLater(PixivWork work, int page) async {
+    if (_library.current == null || work.privateWork) return;
+    try {
+      await _library.toggle(work, page);
+    } on FileSystemException {
+      _notice('无法保存稍后再看，请检查应用数据目录');
+    }
+  }
+
+  Future<void> _showCenter() async {
+    if (_loggingIn) return;
+    final result = await showDialog<Object>(
+      context: context,
+      builder: (context) => PersonalCenter(
+        library: _library,
+        source: widget.source,
+        avatar: _artistAvatar,
+        cover: (work) => GalleryImage(
+          picture: _picture(work, 480),
+          fit: BoxFit.cover,
+          decodeWidth: 120,
+        ),
+        hidden: _prefs.hidden,
+        remove: (work) => _toggleLater(work, 0),
+        onAccount: (owner) {
+          if (owner == null) {
+            _requireLogin();
+          } else {
+            _library.select(owner);
+            _checkProfileOwner(owner);
+          }
+        },
+      ),
+    );
+    if (!mounted) return;
+    if (result is PixivFeedKind) {
+      _navigatePersonal(result);
+    } else if (result is SavedReading) {
+      _switchSource(GallerySource.pixiv);
+      _open(result.work, select: false, savedPage: result.page);
+    } else if (result is CenterAction) {
+      if (result == CenterAction.login) {
+        await _loginFromMenu(
+          switchAccount: _library.owner != null && _library.owner != "guest",
+        );
+      } else {
+        _library.select(null);
+        _session.personalVerified = false;
+        _session.knownBookmarks.clear();
+        _queue.account = null;
+        await _checkLogin();
+      }
+      if (mounted) unawaited(_showCenter());
+    }
+  }
+
   Widget _accountButton({required bool compact}) {
     final enabled = !_loggingIn && !_lookingUpArtwork;
     if (_related && !compact) {
@@ -1362,6 +1478,11 @@ class _GalleryHomeState extends State<GalleryHome> {
           const Divider(height: 1),
         ],
         if (!_related) ...[
+          MenuItemButton(
+            leadingIcon: const Icon(Icons.account_circle_outlined),
+            onPressed: _showCenter,
+            child: const Text('个人中心'),
+          ),
           MenuItemButton(
             leadingIcon: const Icon(Icons.auto_awesome_rounded),
             onPressed: () => _showPersonal(PixivFeedKind.recommendations),
@@ -1595,6 +1716,16 @@ class _GalleryHomeState extends State<GalleryHome> {
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
       items: [
         const PopupMenuItem(value: 'view', child: Text('打开大图')),
+        if (work is PixivWork && !_private && !work.privateWork)
+          PopupMenuItem(
+            value: 'later',
+            enabled: _library.current != null && !_library.unreadable,
+            child: Text(
+              _library.current?.later.containsKey(work.id) == true
+                  ? '移出稍后再看'
+                  : '加入稍后再看',
+            ),
+          ),
         if (work is PixivWork && !work.animated)
           PopupMenuItem(
             value: 'download',
@@ -1611,6 +1742,11 @@ class _GalleryHomeState extends State<GalleryHome> {
     switch (action) {
       case 'view':
         _open(work);
+      case 'later':
+        await _toggleLater(
+          work as PixivWork,
+          _session.history.lastPage(work.id) ?? 0,
+        );
       case 'download':
         await _download(work as PixivWork);
       case 'copy':
@@ -1669,6 +1805,7 @@ class _GalleryHomeState extends State<GalleryHome> {
                         onSource: _switchSource,
                         onFeed: _navigatePersonal,
                         onDiscover: _discover,
+                        onCenter: _showCenter,
                         rankingMenu: _rankingMenu,
                         onQueue: _showQueue,
                         onSettings: _settings,
@@ -2376,6 +2513,9 @@ class _GalleryHomeState extends State<GalleryHome> {
   }
 
   void _checkProfileOwner(String? owner) {
+    if (owner != null && _library.owner != owner && !_loggingIn) {
+      _library.select(owner);
+    }
     if (owner == null && _session.loginStatus == PixivLoginStatus.signedIn) {
       _requireLogin();
       return;

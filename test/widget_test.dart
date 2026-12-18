@@ -350,6 +350,48 @@ void main() {
     await t.pump();
   }
 
+  testWidgets('Personal center reopens a saved page and counts opens only', (
+    t,
+  ) async {
+    final history = PixivHistory();
+    final src = _FixtureSource()..loginState = PixivLoginStatus.signedIn;
+    await start(t, src, history: history);
+    await submitArtwork(t, work.id);
+    await t.pumpAndSettle();
+    await t.tap(find.byTooltip('加入稍后再看'));
+    await t.pumpAndSettle();
+    await t.tap(find.byTooltip('下一页'));
+    await t.pumpAndSettle();
+    expect(history.library.current!.visits, 1);
+    expect(history.library.current!.later[work.id]!.page, 1);
+    await t.tap(find.byTooltip('返回图库'));
+    await t.pumpAndSettle();
+    await t.tap(find.byTooltip('个人中心').hitTestable());
+    await t.pumpAndSettle();
+    expect(find.text('作者资料'), findsOneWidget);
+    expect(find.textContaining('Pixiv ID  302'), findsOneWidget);
+    await t.tap(find.textContaining('续看第 2 页').hitTestable());
+    await t.pumpAndSettle();
+    expect(history.library.current!.visits, 2);
+    expect(history.lastPage(work.id), 1);
+    await t.tap(find.byTooltip('移出稍后再看'));
+    await t.pumpAndSettle();
+    expect(history.library.current!.later, isEmpty);
+  });
+
+  testWidgets('Private browsing ignores statistics and watch later', (t) async {
+    final history = PixivHistory();
+    await start(t, _FixtureSource(), history: history);
+    await t.tap(find.text('登录 Pixiv').hitTestable().first);
+    await t.pumpAndSettle();
+    await t.tap(find.text('私密浏览').hitTestable());
+    await t.pumpAndSettle();
+    await submitArtwork(t, work.id);
+    await t.pumpAndSettle();
+    expect(history.library.current!.visits, 0);
+    expect(find.byTooltip('加入稍后再看'), findsNothing);
+  });
+
   testWidgets(
     'Local suggestions show immediately before a slow online result',
     (t) async {

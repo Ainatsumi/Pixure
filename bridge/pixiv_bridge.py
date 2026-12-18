@@ -159,6 +159,9 @@ class Bridge:
             return self.gallery.account_id()
         if operation == "authStatus":
             return self.gallery.login_status()
+        if operation == "switchAccount":
+            self.gallery.login()
+            return self.gallery.login_status()
         if operation == "login":
             return self.gallery.monitored_login(self.closed)
         if operation in ("profile", "setFollow"):

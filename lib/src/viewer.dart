@@ -32,6 +32,7 @@ class ArtworkViewer extends StatefulWidget {
     this.showInfo = true,
     this.onViewed,
     this.bookmarkAction,
+    this.laterAction,
     this.onReauthenticate,
     this.onDiscover,
     super.key,
@@ -46,6 +47,7 @@ class ArtworkViewer extends StatefulWidget {
   final bool showInfo;
   final void Function(PixivWork, int)? onViewed;
   final Widget Function(PixivWork work)? bookmarkAction;
+  final Widget Function(PixivWork work, int page)? laterAction;
   final Future<bool> Function()? onReauthenticate;
   final ValueChanged<PixivDiscovery>? onDiscover;
 
@@ -744,6 +746,9 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
                                     ),
                                   ),
                                 ],
+                                if (details != null &&
+                                    widget.laterAction != null)
+                                  widget.laterAction!(details, _page),
                                 if (details != null &&
                                     widget.bookmarkAction != null)
                                   widget.bookmarkAction!(details),

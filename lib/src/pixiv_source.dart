@@ -82,6 +82,7 @@ class PixivWork extends GalleryEntry {
     'id': id,
     'title': title,
     'author': author,
+    'authorId': authorId,
     'width': width,
     'height': height,
     'pageCount': pageCount,
@@ -231,6 +232,10 @@ enum PixivLoginStatus {
     'signed_out' => signedOut,
     _ => unknown,
   };
+}
+
+abstract interface class AccountSwitcher {
+  Future<PixivLoginStatus> switchAccount();
 }
 
 abstract interface class PixivSource {

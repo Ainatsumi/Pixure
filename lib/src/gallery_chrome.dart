@@ -14,6 +14,7 @@ class GallerySidebar extends StatelessWidget {
     required this.onSource,
     required this.onFeed,
     required this.onDiscover,
+    required this.onCenter,
     required this.onQueue,
     required this.onSettings,
     required this.rankingMenu,
@@ -25,7 +26,7 @@ class GallerySidebar extends StatelessWidget {
   final PixivFeedKind kind;
   final ValueChanged<GallerySource> onSource;
   final ValueChanged<PixivFeedKind> onFeed;
-  final VoidCallback onDiscover, onQueue, onSettings;
+  final VoidCallback onDiscover, onQueue, onSettings, onCenter;
   final VoidCallback? onCollapse;
   final Widget Function(Widget Function(VoidCallback) button) rankingMenu;
 
@@ -193,6 +194,11 @@ class GallerySidebar extends StatelessWidget {
                     PixivFeedKind.followUpdates,
                   ),
                   group('资料库'),
+                  item(
+                    '个人中心',
+                    Icons.account_circle_outlined,
+                    busy ? null : onCenter,
+                  ),
                   feed(
                     '我的收藏',
                     Icons.favorite_border_rounded,
