@@ -146,3 +146,46 @@ def local_preview(path, max_edge, cache, *, manager=None, cancel=None):
         raise ValueError("图片尺寸过大，无法安全预览。") from error
     except (OSError, ValueError, SyntaxError) as error:
         raise OSError("无法预览本地图片：文件可能已损坏、无法读取或格式不受支持。") from error
+
+
+def duplicate_groups(first, second, cancel, *, excluded=()):
+    """Read only. Compare equal-sized candidates and ignore overlapping paths."""
+    sizes = {}
+    seen = set()
+    for root in dict.fromkeys((first, second)):
+        if not root.is_absolute() or not root.is_dir():
+            raise ValueError("找不到所选图片文件夹。")
+        root = root.resolve()
+        if any(root.is_relative_to(folder) for folder in excluded):
+            raise ValueError("请选择源图文件夹。")
+        for path in _paths(root, cancel, excluded):
+            if path in seen:
+                continue
+            seen.add(path)
+            try:
+                info = path.stat(follow_symlinks=False)
+                if not info.st_size or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    continue
+                sizes.setdefault(info.st_size, []).append(path)
+            except OSError:
+                continue
+    result = []
+    for paths in sizes.values():
+        if len(paths) < 2:
+            continue
+        groups = {}
+        for path in paths:
+            check_cancel(cancel)
+            digest = sha256()
+            try:
+                with path.open("rb") as stream:
+                    while chunk := stream.read(262144):
+                        check_cancel(cancel)
+                        digest.update(chunk)
+                groups.setdefault(digest.digest(), []).append(str(path))
+            except InterruptedError:
+                raise
+            except OSError:
+                continue
+        result.extend(group for group in groups.values() if len(group) > 1)
+    return result

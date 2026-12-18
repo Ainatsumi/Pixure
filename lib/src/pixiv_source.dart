@@ -291,6 +291,7 @@ abstract interface class PixivSource {
     String? directory,
     int? pageIndex,
     bool saveCopy = false,
+    String nameTemplate = '',
     OperationCancellation? cancellation,
     required DownloadProgress onProgress,
   });

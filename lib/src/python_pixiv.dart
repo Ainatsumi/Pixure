@@ -14,6 +14,7 @@ class PythonPixiv
         PixivSource,
         AccountSwitcher,
         LocalLibrary,
+        DuplicateSource,
         PreviewCacheSource,
         UgoiraSource,
         RuntimeDiagnosticsSource {
@@ -27,6 +28,21 @@ class PythonPixiv
   final _images = <(PixivImageRef, bool), _ImageFlight>{};
   var _lastId = 0;
   var _closed = false;
+
+  @override
+  Future<List<List<String>>> duplicates(
+    String first,
+    String second,
+    OperationCancellation cancellation,
+  ) async {
+    final result = await _request(
+      'duplicates',
+      arguments: {'first': first, 'second': second},
+      timeout: null,
+      cancellation: cancellation,
+    ) as List;
+    return result.map((group) => (group as List).cast<String>()).toList();
+  }
 
   @override
   Future<void> scanFolder(
@@ -349,6 +365,7 @@ class PythonPixiv
     String? directory,
     int? pageIndex,
     bool saveCopy = false,
+    String nameTemplate = '',
     OperationCancellation? cancellation,
     required DownloadProgress onProgress,
   }) async {
@@ -359,6 +376,12 @@ class PythonPixiv
         'directory': directory,
         'pageIndex': pageIndex,
         'saveCopy': saveCopy,
+        if (nameTemplate.isNotEmpty)
+          'naming': {
+            'template': nameTemplate,
+            'title': work.title,
+            'author': work.author,
+          },
       },
       timeout: null,
       onProgress: onProgress,

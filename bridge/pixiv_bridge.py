@@ -15,7 +15,7 @@ import traceback
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from image_organizer.config import default_home
-from image_organizer.core.local_images import local_preview, scan_local_batches
+from image_organizer.core.local_images import duplicate_groups, local_preview, scan_local_batches
 from image_organizer.core.preview_cache import PreviewCache
 from image_organizer.core.edge_session import edge_executable
 from image_organizer.core.image_work import ImageWork
@@ -144,6 +144,9 @@ class Bridge:
             return self.preview_cache.configure(request.get("bytes"))
         if operation == "cacheClear":
             return self.preview_cache.clear(request.get("category"))
+        if operation == "duplicates":
+            return duplicate_groups(Path(request["first"]), Path(request["second"]), cancel,
+                                    excluded=self.preview_cache.roots)
         if operation == "localScan":
             def emit(items):
                 self.send({"id": request["id"], "batch": items})
@@ -286,6 +289,7 @@ class Bridge:
             path = self.gallery.download(
                 work, destination, progress, cancel, page_index=page_index,
                 save_copy=request.get("saveCopy") is True,
+                naming=request.get("naming"),
             )
             return str(path)
         raise ValueError("未知的 Pixiv 桥接请求。")
@@ -321,7 +325,7 @@ def main() -> None:
                     bridge.execute(request)
                 else:
                     cancellable = operation in (
-                        "download", "localScan", "localPreview", "image", "searchTags", "artwork", "detail", "works", "ugoira",
+                        "download", "localScan", "duplicates", "localPreview", "image", "searchTags", "artwork", "detail", "works", "ugoira",
                     )
                     cancel = bridge.register(request["id"]) if cancellable else None
                     full_local = operation == "localPreview" and request.get("maxEdge") is None
@@ -332,7 +336,7 @@ def main() -> None:
                         )
                         continue
                     worker = {
-                        "localPreview": local_images, "localScan": local, "download": downloads,
+                        "localPreview": local_images, "localScan": local, "duplicates": local, "download": downloads,
                         "searchTags": suggestions, "ugoira": local_images, "cacheStats": settings,
                         "cacheLimit": settings, "cacheClear": settings,
                     }.get(operation, session)

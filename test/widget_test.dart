@@ -46,6 +46,7 @@ class _FixtureSource implements PixivSource, LocalLibrary {
   List<PixivWork>? detailPages;
   String? downloadedId;
   String? downloadedDirectory;
+  final templates = <String>[];
   final downloadPages = <int?>[];
   Completer<String>? downloadAttempt;
   var loginChecks = 0;
@@ -282,11 +283,13 @@ class _FixtureSource implements PixivSource, LocalLibrary {
     String? directory,
     int? pageIndex,
     bool saveCopy = false,
+    String nameTemplate = '',
     OperationCancellation? cancellation,
     required DownloadProgress onProgress,
   }) async {
     downloadedId = value.id;
     downloadedDirectory = directory;
+    templates.add(nameTemplate);
     downloadPages.add(pageIndex);
     final folder = File('downloads/${value.id}').absolute.path;
     final total = pageIndex == null ? value.pageCount : 1;
@@ -349,6 +352,45 @@ void main() {
     await t.testTextInput.receiveAction(TextInputAction.done);
     await t.pump();
   }
+
+  test(
+    'Batch deduplicates and persists naming and non-private successes',
+    () async {
+      final dir = await Directory.systemTemp.createTemp();
+      addTearDown(() => dir.delete(recursive: true));
+      final file = File('${dir.path}/queue.json');
+      final src = _FixtureSource();
+      final queue = await DownloadQueue.load(src, storage: file);
+      addTearDown(queue.dispose);
+      queue.setTemplate('{id}_{page}');
+      expect(queue.addBatch([work, work], dir.path, record: true), 1);
+      queue.setTemplate('{title}_{page}');
+      expect(
+        queue.addBatch(
+          [work],
+          Directory('${dir.path}/private').path,
+          record: false,
+        ),
+        1,
+      );
+      final done = Completer<void>();
+      queue.addListener(() {
+        if (queue.current == null && !done.isCompleted) done.complete();
+      });
+      await done.future.timeout(const Duration(seconds: 5));
+      await queue.flushed;
+      final restored = await DownloadQueue.load(src, storage: file);
+      addTearDown(restored.dispose);
+      expect(src.templates, ['{id}_{page}', '{title}_{page}']);
+      expect(restored.template, '{title}_{page}');
+      expect(restored.history.single.matches(work.author), isTrue);
+      expect(restored.history.single.id, work.id);
+      expect(restored.tasks, isEmpty);
+      restored.clearHistory();
+      await restored.flushed;
+      expect(restored.history, isEmpty);
+    },
+  );
 
   testWidgets('Personal center reopens a saved page and counts opens only', (
     t,

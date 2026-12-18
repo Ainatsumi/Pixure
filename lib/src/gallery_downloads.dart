@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'download_queue.dart';
+import 'download_tools.dart';
 import 'pixiv_source.dart';
 
 /// Presentation for the same download queue in the shelf and the modal dialog.
@@ -28,7 +29,16 @@ class GalleryDownloads {
     showDialog<void>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('下载队列'),
+        title: Row(
+          children: [
+            const Expanded(child: Text('下载队列')),
+            TextButton.icon(
+              onPressed: () => downloadTools(context, queue, reveal),
+              icon: const Icon(Icons.history),
+              label: const Text('历史与命名'),
+            ),
+          ],
+        ),
         content: SizedBox(
           width: 660,
           height: 420,

@@ -688,7 +688,7 @@ class PixivGallery:
             ))
         return items
 
-    def download(self, reference, destination, progress, cancel, *, page_index=None, save_copy=False):
+    def download(self, reference, destination, progress, cancel, *, page_index=None, save_copy=False, naming=None):
         work = artwork_id(reference)
         progress(0, 0, f"正在读取 Pixiv 作品 {work}…")
         artwork = self._artwork(work, cancel)
@@ -696,4 +696,4 @@ class PixivGallery:
             raise ValueError("动图仅支持播放，暂不提供原图下载。")
         pages = artwork.pages
         return download_work(work, destination, self.profile, progress, cancel,
-                             page_index=page_index, pages=pages, save_copy=save_copy)
+                             page_index=page_index, pages=pages, save_copy=save_copy, naming=naming)

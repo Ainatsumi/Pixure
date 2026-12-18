@@ -8,6 +8,37 @@ import 'app_storage.dart';
 import 'operation_cancellation.dart';
 import 'pixiv_source.dart';
 
+class DownloadRecord {
+  const DownloadRecord(
+    this.id,
+    this.title,
+    this.author,
+    this.folder,
+    this.scope,
+    this.date,
+  );
+  final String id, title, author, folder, scope, date;
+  Json toJson() => {
+    'id': id,
+    'title': title,
+    'author': author,
+    'folder': folder,
+    'scope': scope,
+    'date': date,
+  };
+  factory DownloadRecord.fromJson(Json row) => DownloadRecord(
+    row['id'] as String,
+    row['title'] as String,
+    row['author'] as String,
+    row['folder'] as String,
+    row['scope'] as String,
+    row['date'] as String,
+  );
+  bool matches(String query) => '$id $title $author $folder'
+      .toLowerCase()
+      .contains(query.trim().toLowerCase());
+}
+
 enum DownloadState {
   paused,
   waiting,
@@ -29,6 +60,8 @@ class DownloadTask {
   Object? error;
   String? owner;
   bool saveCopy = false;
+  String nameTemplate = '';
+  bool recordHistory = false;
   bool needsLogin = false;
   bool userPaused = false;
 
@@ -46,6 +79,9 @@ class DownloadTask {
   Map<String, Object?> toJson() => {
     'id': work.id,
     'title': work.title,
+    'author': work.author,
+    'template': nameTemplate,
+    'record': recordHistory,
     'pageCount': work.pageCount,
     'directory': directory,
     'pageIndex': pageIndex,
@@ -72,7 +108,7 @@ class DownloadTask {
           id: id,
           title: json['title'] as String,
           pageCount: count,
-          author: '',
+          author: json['author'] as String? ?? '',
           width: 0,
           height: 0,
           cover: (url: '', fallback: ''),
@@ -80,6 +116,8 @@ class DownloadTask {
         directory,
         page,
       )
+      ..nameTemplate = json['template'] as String? ?? ''
+      ..recordHistory = json['record'] == true
       ..state = DownloadState.paused
       ..owner = json['owner'] as String?
       ..saveCopy = json['saveCopy'] == true
@@ -93,6 +131,37 @@ class DownloadQueue extends ChangeNotifier {
   final PixivSource source;
   final File? file;
   final tasks = <DownloadTask>[];
+  final history = <DownloadRecord>[];
+  String template = '';
+  bool historyError = false;
+  File get _archive => File('${file!.path}.history.json');
+
+  void setTemplate(String value) {
+    template = value;
+    _saveHistory();
+  }
+
+  void clearHistory() {
+    history.clear();
+    _saveHistory();
+  }
+
+  void _saveHistory() {
+    if (file != null) {
+      final data = jsonEncode({'template': template, 'items': history});
+      _writes = _writes.then((_) async {
+        try {
+          await replaceStateFile(_archive, data);
+          historyError = false;
+        } catch (_) {
+          historyError = true;
+        }
+        if (!_closed) notifyListeners();
+      });
+    }
+    if (!_closed) notifyListeners();
+  }
+
   DownloadTask? current;
   OperationCancellation? _activeCancellation;
   String? systemDirectory;
@@ -160,6 +229,17 @@ class DownloadQueue extends ChangeNotifier {
     } catch (_) {
       queue.saveFailed = true;
     }
+    try {
+      if (await queue._archive.exists()) {
+        final archive = jsonDecode(await queue._archive.readAsString()) as Json;
+        queue.template = archive['template'] as String;
+        queue.history.addAll(
+          (archive['items'] as List).cast<Json>().map(DownloadRecord.fromJson),
+        );
+      }
+    } catch (_) {
+      queue.historyError = true;
+    }
     return queue;
   }
 
@@ -215,17 +295,52 @@ class DownloadQueue extends ChangeNotifier {
         t.state != DownloadState.saved,
   );
 
-  bool add(PixivWork work, String? directory, int? pageIndex) {
+  bool add(
+    PixivWork work,
+    String? directory,
+    int? pageIndex, {
+    bool record = true,
+  }) {
+    if (!_enqueue(work, directory, pageIndex, record: record)) return false;
+    _save();
+    _advance();
+    return true;
+  }
+
+  bool _enqueue(
+    PixivWork work,
+    String? directory,
+    int? pageIndex, {
+    required bool record,
+  }) {
     if (_closed || _overlap(work, directory, pageIndex)) return false;
     tasks.add(
       DownloadTask(work, directory, pageIndex)
+        ..nameTemplate = template
+        ..recordHistory = record && !work.privateWork
         ..owner = account
         ..needsLogin = _blocked
         ..state = _blocked ? DownloadState.paused : DownloadState.waiting,
     );
-    _save();
-    _advance();
     return true;
+  }
+
+  int addBatch(
+    Iterable<PixivWork> works,
+    String? directory, {
+    required bool record,
+  }) {
+    var count = 0;
+    for (final work in works) {
+      if (!work.animated && _enqueue(work, directory, null, record: record)) {
+        count++;
+      }
+    }
+    if (count > 0) {
+      _save();
+      _advance();
+    }
+    return count;
   }
 
   void pause(DownloadTask task) {
@@ -356,6 +471,7 @@ class DownloadQueue extends ChangeNotifier {
         directory: task.directory,
         pageIndex: task.pageIndex,
         saveCopy: task.saveCopy,
+        nameTemplate: task.nameTemplate,
         cancellation: cancellation,
         onProgress: (progress) {
           if (_closed || current != task) return;
@@ -368,6 +484,20 @@ class DownloadQueue extends ChangeNotifier {
         tasks.remove(task);
       } else {
         task.state = DownloadState.saved;
+        if (task.recordHistory) {
+          history.insert(
+            0,
+            DownloadRecord(
+              task.work.id,
+              task.work.title,
+              task.work.author,
+              task.savedFolder!,
+              task.scope,
+              DateTime.now().toIso8601String(),
+            ),
+          );
+          _saveHistory();
+        }
       }
     } catch (error) {
       if (cancellation.cancelled) {

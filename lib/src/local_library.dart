@@ -43,6 +43,14 @@ class LocalImage extends GalleryEntry {
   final int height;
 }
 
+abstract interface class DuplicateSource {
+  Future<List<List<String>>> duplicates(
+    String first,
+    String second,
+    OperationCancellation cancellation,
+  );
+}
+
 abstract interface class LocalLibrary {
   Future<void> scanFolder(
     String path, {

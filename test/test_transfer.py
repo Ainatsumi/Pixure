@@ -41,6 +41,40 @@ class TransferTest(unittest.TestCase):
                                 page_index=1, save_copy=copy,
                                 on_progress=lambda n, *_: self.progress.append(n))
 
+    def test_named_page_resume_and_conflict(self):
+        naming = dict(template="{author}_{title}_{id}_{page}", author="A/B", title="夜:景")
+        def run():
+            return pixiv.download_work("12345", self.root, self.root, pages=[self.page]*2,
+                                       page_index=1, naming=naming)
+        with patch.object(pixiv, "_download", side_effect=lambda _, path, __: path.write_bytes(self.raw)) as transfer:
+            target = run() / "A_B_夜_景_12345_2.jpg"
+            self.assertEqual(target.read_bytes(), self.raw)
+            run()
+            self.assertEqual(transfer.call_count, 1)
+            target.write_bytes(b"keep")
+            with self.assertRaises(FileExistsError):
+                run()
+            self.assertEqual(target.read_bytes(), b"keep")
+
+    def test_read_only_duplicates(self):
+        from threading import Event
+        from image_organizer.core.local_images import duplicate_groups
+        other = self.root / "other"
+        other.mkdir()
+        one = self.root / "one.jpg"
+        two = other / "two.jpg"
+        one.write_bytes(self.raw)
+        two.write_bytes(self.raw)
+        (other / "different.jpg").write_bytes(self.raw[::-1])
+        stop = Event()
+        groups = duplicate_groups(self.root, other, stop)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(set(groups[0]), {str(one), str(two)})
+        self.assertEqual(two.read_bytes(), self.raw)
+        stop.set()
+        with self.assertRaises(InterruptedError):
+            duplicate_groups(self.root, other, stop)
+
     def test_truncation_then_retry(self):
         for length in (None, len(self.raw)):
             with self.assertRaises(OSError):

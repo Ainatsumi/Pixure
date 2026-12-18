@@ -314,40 +314,59 @@ class _NoRedirect(HTTPRedirectHandler):
 
 
 def _download(page: _Page, destination: Path, cancel) -> None:
+    filename = page.filename
     request = Request(page.url, headers={"Referer": f"{_PIXIV}/", "Accept": "image/*"})
     try:
         with build_opener(_NoRedirect()).open(request, timeout=15) as response, destination.open("xb") as out:
             if response.status != 200 or not response.headers.get_content_type().startswith("image/"):
-                raise OSError(f"Pixiv 返回了无效图片：{page.filename}")
+                raise OSError(f"Pixiv 返回了无效图片：{filename}")
             while chunk := response.read(256 * 1024):
                 _check_cancel(cancel)
                 out.write(chunk)
             length = response.headers.get("Content-Length")
             if length is not None and (not length.isdecimal() or out.tell() != int(length)):
-                raise OSError(f"原图传输不完整，请重试：{page.filename}")
+                raise OSError(f"原图传输不完整，请重试：{filename}")
     except HTTPError as error:
-        raise OSError(f"下载 {page.filename} 失败（HTTP {error.code}）。") from error
+        raise OSError(f"下载 {filename} 失败（HTTP {error.code}）。") from error
     except URLError as error:
-        raise OSError(f"下载 {page.filename} 时连接失败。") from error
+        raise OSError(f"下载 {filename} 时连接失败。") from error
     except HTTPException as error:
-        raise OSError(f"下载 {page.filename} 时图片传输中断。") from error
+        raise OSError(f"下载 {filename} 时图片传输中断。") from error
     _verify_original(destination, page)
 
 
 def _verify_original(path: Path, page: _Page) -> None:
+    filename = page.filename
     try:
         with Image.open(path) as image:
             if image.size != (page.width, page.height):
-                raise OSError(f"Pixiv 原图尺寸不符：{page.filename}")
+                raise OSError(f"Pixiv 原图尺寸不符：{filename}")
             image.verify()
         with Image.open(path) as image:
             image.load()
     except Image.DecompressionBombError as error:
-        raise OSError(f"Pixiv 原图超出 Pillow 的解码尺寸限制：{page.filename}") from error
+        raise OSError(f"Pixiv 原图超出 Pillow 的解码尺寸限制：{filename}") from error
+
+
+def download_name(filename, naming, work, number):
+    if not naming or not naming.get("template"):
+        return filename
+    template = naming["template"]
+    if "{page}" not in template or len(template) > 100:
+        raise ValueError("命名模板需包含 {page} 且不超过 100 个字符。")
+    fields = {"id": work, "page": str(number + 1),
+              "title": naming.get("title", "")[:40], "author": naming.get("author", "")[:30]}
+    stem = re.sub(r"\{(id|page|title|author)\}", lambda m: fields[m[1]], template)
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", stem).strip(" .")
+    if re.match(r"(?i)^(con|nul|aux|prn|com\d|lpt\d) *(?:\.|$)", stem):
+        stem = "_" + stem
+    if len(stem.encode("utf-16-le")) > 390:
+        raise ValueError("生成的文件名太长，请缩短命名模板。")
+    return stem + Path(filename).suffix
 
 
 def download_work(value: str, output: Path, profile: Path, on_progress=None, cancel=None,
-                  *, save_copy: bool = False, page_index: int | None = None, pages: list[_Page] | None = None) -> Path:
+                  *, save_copy: bool = False, page_index: int | None = None, pages: list[_Page] | None = None, naming=None) -> Path:
     work = artwork_id(value)
     target = output / work
     _check_cancel(cancel)
@@ -364,12 +383,13 @@ def download_work(value: str, output: Path, profile: Path, on_progress=None, can
     with tempfile.TemporaryDirectory(prefix=".pixure-", dir=target) as temp:
         for done, page in enumerate(pages):
             _check_cancel(cancel)
-            destination = target / page.filename
-            if on_progress:
-                on_progress(done, total, f"正在处理 {page.filename}")
             number = page_index if page_index is not None else done
+            filename = download_name(page.filename, naming, work, number)
+            destination = target / filename
+            if on_progress:
+                on_progress(done, total, f"正在处理 {filename}")
             if not _matches(destination, page, work, number):
-                staged = Path(temp) / page.filename
+                staged = Path(temp) / filename
                 _download(page, staged, cancel)
                 _check_cancel(cancel)
                 receipt = _receipt(staged, page, work, number)
@@ -385,7 +405,7 @@ def download_work(value: str, output: Path, profile: Path, on_progress=None, can
                         if destination.is_file() and _receipt(destination, page, work, number) == receipt:
                             break
                         if not save_copy:
-                            raise FileExistsError(f"同名文件与原图不同，已保留原文件：{page.filename}")
+                            raise FileExistsError(f"同名文件与原图不同，已保留原文件：{filename}")
                         destination = target / f"{staged.stem} ({suffix + 1}){staged.suffix}"
                 else:
                     raise FileExistsError("同名文件过多，请更换保存目录。")
@@ -393,7 +413,7 @@ def download_work(value: str, output: Path, profile: Path, on_progress=None, can
                 record.write_text(json.dumps(receipt), encoding="utf-8")
                 record.replace(_record_path(destination))
             if on_progress:
-                on_progress(done + 1, total, f"已保存 {page.filename}")
+                on_progress(done + 1, total, f"已保存 {filename}")
     return target
 
 

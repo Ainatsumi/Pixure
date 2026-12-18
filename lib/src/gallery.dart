@@ -14,6 +14,7 @@ import 'gallery_entry.dart';
 import 'gallery_session.dart';
 import 'gallery_downloads.dart';
 import 'download_queue.dart';
+import 'download_tools.dart';
 import 'download_folder_dialog.dart';
 import 'gallery_image.dart';
 import 'gallery_chrome.dart';
@@ -146,6 +147,24 @@ class _GalleryHomeState extends State<GalleryHome> {
   String? _localNote;
   LocalImage? _localSelected;
   List<LocalImage> _localImages = [];
+  final _localSearch = TextEditingController();
+  String get _localQuery => _localSearch.text.trim().toLowerCase();
+  List<LocalImage> get _filteredImages {
+    final query = _localQuery;
+    if (query.isEmpty) return _localImages;
+    final folders = _queue.history
+        .where((r) => r.matches(query))
+        .map((r) => Directory(r.folder).path.toLowerCase())
+        .toSet();
+    return _localImages
+        .where(
+          (image) =>
+              image.path.toLowerCase().contains(query) ||
+              folders.contains(File(image.path).parent.path.toLowerCase()),
+        )
+        .toList();
+  }
+
   MaterialPageRoute<void>? _viewerRoute;
 
   bool get _private =>
@@ -177,7 +196,7 @@ class _GalleryHomeState extends State<GalleryHome> {
   bool get _showPersonalContent => !_isPersonal || _session.personalVerified;
   bool get _masonry => widget.layouts.masonry(_source);
   List<GalleryEntry> get _entries => _isLocal
-      ? _localImages
+      ? _filteredImages
       : _showPersonalContent
       ? _visibleEntries(_feed)
       : [];
@@ -326,6 +345,7 @@ class _GalleryHomeState extends State<GalleryHome> {
     }
     _localScan?.cancel();
     _artworkLookup?.cancel();
+    _localSearch.dispose();
     _localScroll.dispose();
     super.dispose();
   }
@@ -378,6 +398,7 @@ class _GalleryHomeState extends State<GalleryHome> {
       _localNote = null;
       _localError = null;
       if (!retain) {
+        _localSearch.clear();
         _localHasSnapshot = false;
         _localImages = found;
         _localSelected = null;
@@ -988,6 +1009,88 @@ class _GalleryHomeState extends State<GalleryHome> {
     }
   }
 
+  Future<void> _batchDownload() async {
+    final works = _entries
+        .whereType<PixivWork>()
+        .where((w) => !w.animated)
+        .toList();
+    if (works.isEmpty) {
+      _notice('没有可下载的静态作品');
+      return;
+    }
+    final destination = _session.directory ?? widget.layouts.downloadDirectory;
+    try {
+      final folder = destination ?? await _systemDownloadRoot();
+      if (!mounted) return;
+      final chosen = await chooseBatch(
+        context,
+        works,
+        (w) => GalleryImage(
+          picture: _picture(w, 480),
+          fit: BoxFit.cover,
+          decodeWidth: 100,
+        ),
+        folder,
+      );
+      if (!mounted || chosen == null || !_canDownload) return;
+      _session.hideStatus = false;
+      final count = _queue.addBatch(chosen, destination, record: !_private);
+      _notice(
+        '已加入 $count 部 · 跳过重复任务 ${chosen.length - count} 部',
+        action: SnackBarAction(label: '查看队列', onPressed: _showQueue),
+      );
+    } catch (error) {
+      _notice(error.toString());
+    }
+  }
+
+  Future<void> _offlineDownloads() async {
+    try {
+      final folder =
+          _session.directory ??
+          widget.layouts.downloadDirectory ??
+          await _systemDownloadRoot();
+      if (mounted) await _scanFolder(folder);
+    } catch (error) {
+      _notice(error.toString());
+    }
+  }
+
+  Future<void> _compare(String first, bool another) async {
+    final source = widget.localLibrary;
+    if (source is! DuplicateSource) return;
+    try {
+      final second = another
+          ? await _desktop.invokeMethod<String>('pickFolder')
+          : first;
+      final revision = DateTime.now().microsecondsSinceEpoch.toString();
+      if (!mounted || second == null) return;
+      await compareFolders(
+        context,
+        source as DuplicateSource,
+        first,
+        second,
+        _reveal,
+        (path) => GalleryImage(
+          picture: _picture(
+            LocalImage(
+              path: path,
+              title: path,
+              width: 0,
+              height: 0,
+              revision: revision,
+            ),
+            480,
+          ),
+          fit: BoxFit.contain,
+          decodeWidth: 120,
+        ),
+      );
+    } catch (error) {
+      _notice(error.toString());
+    }
+  }
+
   Future<void> _download(PixivWork work, {int? pageIndex}) async {
     if (!_canDownload) return;
     final destination = _session.directory ?? widget.layouts.downloadDirectory;
@@ -1000,7 +1103,7 @@ class _GalleryHomeState extends State<GalleryHome> {
     }
     if (!mounted || !_canDownload) return;
     _session.hideStatus = false;
-    if (!_queue.add(work, destination, pageIndex)) {
+    if (!_queue.add(work, destination, pageIndex, record: !_private)) {
       _notice(
         '未重复加入：同一作品在此目录的待下载页码有重叠。',
         action: SnackBarAction(label: '查看队列', onPressed: _showQueue),
@@ -2100,6 +2203,14 @@ class _GalleryHomeState extends State<GalleryHome> {
                       ),
                     ),
                   ),
+                  if (!_isLocal && _feed.kind != PixivFeedKind.following)
+                    IconButton(
+                      tooltip: '批量下载',
+                      onPressed: _canDownload && entries.isNotEmpty
+                          ? _batchDownload
+                          : null,
+                      icon: const Icon(Icons.playlist_add_check_rounded),
+                    ),
                   if (_isLocal)
                     OutlinedButton.icon(
                       onPressed: _openingFolder ? null : _openFolder,
@@ -2171,6 +2282,65 @@ class _GalleryHomeState extends State<GalleryHome> {
                     ),
                 ],
               ),
+              if (_isLocal)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 6),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _localSearch,
+                          enabled: localRoot != null,
+                          decoration: const InputDecoration(
+                            isDense: true,
+                            prefixIcon: Icon(Icons.search),
+                            hintText: '离线搜索文件名、路径、作品 ID、标题或作者',
+                          ),
+                          onChanged: (value) {
+                            setState(() {
+                              _localSelected = null;
+                              _peek = false;
+                            });
+                            if (_localScroll.hasClients) _localScroll.jumpTo(0);
+                          },
+                        ),
+                      ),
+                      TextButton.icon(
+                        onPressed: _localLoading ? null : _offlineDownloads,
+                        icon: const Icon(Icons.download_done),
+                        label: const Text('下载图库'),
+                      ),
+                      if (widget.localLibrary is DuplicateSource)
+                        PopupMenuButton<bool>(
+                          enabled: localRoot != null && !_localLoading,
+                          tooltip: '跨目录查重',
+                          onSelected: (another) =>
+                              _compare(localRoot!, another),
+                          itemBuilder: (_) => const [
+                            PopupMenuItem(
+                              value: false,
+                              child: Text('当前目录及子目录'),
+                            ),
+                            PopupMenuItem(
+                              value: true,
+                              child: Text('再选择一个目录比对'),
+                            ),
+                          ],
+                          child: Padding(
+                            padding: const EdgeInsets.all(10),
+                            child: Text(
+                              '跨目录查重',
+                              style: TextStyle(
+                                color: localRoot == null || _localLoading
+                                    ? theme.disabledColor
+                                    : theme.colorScheme.primary,
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
               if (compact && visibility != null)
                 Align(alignment: Alignment.centerRight, child: visibility),
               if (compact && error != null)
@@ -2283,7 +2453,7 @@ class _GalleryHomeState extends State<GalleryHome> {
       : feed.entries.where((e) => !_prefs.hidden(e)).toList();
 
   Widget _galleryView(GalleryFeed? feed) {
-    final entries = feed == null ? _localImages : _visibleEntries(feed);
+    final entries = feed == null ? _filteredImages : _visibleEntries(feed);
     if (entries.isEmpty) {
       return Center(child: _emptyState(feed));
     }
@@ -2462,7 +2632,9 @@ class _GalleryHomeState extends State<GalleryHome> {
         ? _localRoot == null
               ? '打开文件夹以浏览本地图片'
               : _localError == null
-              ? '未找到可浏览的图片'
+              ? _localQuery.isEmpty
+                    ? '未找到可浏览的图片'
+                    : '没有匹配的本地图片'
               : '请重试或选择其他文件夹'
         : feed.entries.isNotEmpty
         ? '当前作品均被标签屏蔽，可在「发现」中管理'
