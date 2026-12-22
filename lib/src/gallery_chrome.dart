@@ -244,11 +244,13 @@ class GallerySettings extends StatelessWidget {
     required this.directory,
     this.cache,
     this.runtime,
+    this.network,
+    this.about,
   });
   final GalleryLayouts layouts;
   final ValueChanged<Future<void>> save;
   final VoidCallback directory;
-  final VoidCallback? cache, runtime;
+  final VoidCallback? cache, runtime, network, about;
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -260,9 +262,11 @@ class GallerySettings extends StatelessWidget {
           String label,
           GalleryOption key, {
           bool inverse = false,
+          String? explanation,
         }) => SwitchListTile(
           secondary: Icon(icon, color: palette.primary),
           title: Text(label),
+          subtitle: explanation == null ? null : Text(explanation),
           value: layouts.enabled(key) != inverse,
           onChanged: (_) => save(layouts.change(key)),
         );
@@ -324,6 +328,12 @@ class GallerySettings extends StatelessWidget {
                         GalleryOption.hideInfo,
                         inverse: true,
                       ),
+                      option(
+                        Icons.bolt_outlined,
+                        '预加载相邻作品',
+                        GalleryOption.preloadAdjacent,
+                        explanation: '当前大图显示后，后台请求前后各一张 Pixiv 单页预览。私密浏览时不启用。',
+                      ),
                     ],
                   ),
                 ),
@@ -350,6 +360,32 @@ class GallerySettings extends StatelessWidget {
                       subtitle: const Text('按类别查看占用、限制容量或清理'),
                       trailing: const Icon(Icons.chevron_right_rounded),
                       onTap: cache,
+                    ),
+                  ),
+                if (network != null)
+                  Card(
+                    child: ListTile(
+                      leading: Icon(
+                        Icons.public_rounded,
+                        color: palette.primary,
+                      ),
+                      title: const Text('网络'),
+                      subtitle: const Text('代理设置与连通性检测'),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: network,
+                    ),
+                  ),
+                if (about != null)
+                  Card(
+                    child: ListTile(
+                      leading: Icon(
+                        Icons.info_outline_rounded,
+                        color: palette.primary,
+                      ),
+                      title: const Text('关于'),
+                      subtitle: const Text('版本、发布说明和手动更新'),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: about,
                     ),
                   ),
                 if (runtime != null)

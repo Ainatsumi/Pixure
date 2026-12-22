@@ -7,13 +7,18 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import zipfile
 
 PROJECT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT / "bridge"))
+from image_organizer.core.update_checks import Asset, Distribution, Release, Version, _ARCHIVE_LIMIT, _local_zip
+
 IDENTITY = "Pixure.Windows.Bundle.v1"
 MANIFEST = "pixure-manifest.json"
 DOCS = {
@@ -188,7 +193,7 @@ def write_archive(output: Path, version: str, sources: dict[str, Path]) -> None:
         add(MANIFEST, (json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
 
 
-def verify_archive(archive_path: Path, destination: Path) -> tuple[Path, str, int]:
+def verify_archive(archive_path: Path, destination: Path | None) -> tuple[Path | None, str, int]:
     with zipfile.ZipFile(archive_path) as archive:
         entries = {}
         root = None
@@ -223,9 +228,138 @@ def verify_archive(archive_path: Path, destination: Path) -> tuple[Path, str, in
             if (not isinstance(digest, str) or
                 hashlib.sha256(archive.read(f"{root}/{name}")).hexdigest() != digest):
                 raise ValueError(f"attachment hash mismatch: {name}")
-        destination.mkdir(parents=False)
-        archive.extractall(destination)
-    return destination / root, version, len(expected)
+        if destination is not None:
+            destination.mkdir(parents=False)
+            archive.extractall(destination)
+    return destination / root if destination is not None else None, version, len(expected)
+
+
+_DISTRIBUTION_PLAN = "pixure-release-plan.json"
+
+
+def checksum_proof(archive: Path) -> str:
+    check_file(archive)
+    proof = check_file(archive.with_suffix(archive.suffix + ".sha256"))
+    with proof.open("rb") as stream:
+        raw = stream.read(513)
+    if len(raw) > 512:
+        raise ValueError("detached checksum is too large")
+    text = raw.decode("ascii").rstrip("\r\n")
+    digest = file_hash(archive)
+    if text != f"{digest}  {archive.name}":
+        raise ValueError("release zip digest or filename does not match its detached checksum")
+    return digest
+
+
+def _proof_text(filename: str, digest: str) -> str:
+    return f"{digest}  {filename}\n"
+
+
+def _expected_plan(directory: Path, canonical: Distribution, version: str,
+                   digest: str, files: int) -> dict:
+    assets = []
+    for name in (canonical.asset, canonical.checksum):
+        path = check_file(directory / name)
+        sha = digest if name == canonical.asset else file_hash(path)
+        assets.append({
+            "name": name,
+            "size": path.stat().st_size,
+            "digest": f"sha256:{sha}",
+            "expected_browser_download_url": canonical.download_url(name),
+        })
+    return {
+        "format": "Pixure.ReleasePlan.v1",
+        "staged_only": True,
+        "published": False,
+        "tag_name": canonical.tag,
+        "expected_release_page": canonical.page,
+        "prerelease": canonical.prerelease,
+        "build_version": version,
+        "manifest_files": files,
+        "assets": assets,
+    }
+
+
+def preflight_distribution(directory: Path, expected_tag: str | None = None) -> dict:
+    info = directory.lstat()
+    if is_link(info) or not stat.S_ISDIR(info.st_mode):
+        raise ValueError("distribution must be a plain local directory")
+    plan_file = check_file(directory / _DISTRIBUTION_PLAN)
+    with plan_file.open("rb") as stream:
+        raw = stream.read(8193)
+    if len(raw) > 8192:
+        raise ValueError("distribution plan is too large")
+    plan = json.loads(raw)
+    if not isinstance(plan, dict) or not isinstance(plan.get("build_version"), str):
+        raise ValueError("invalid distribution plan")
+    canonical = Distribution.for_build(plan["build_version"])
+    if expected_tag is not None and expected_tag != canonical.tag:
+        raise ValueError("distribution does not match the requested release tag")
+    if {p.name for p in directory.iterdir()} != {canonical.asset, canonical.checksum, _DISTRIBUTION_PLAN}:
+        raise ValueError("distribution folder must contain only its canonical ZIP, checksum, and local plan")
+
+    archive = directory / canonical.asset
+    if not 0 < check_file(archive).stat().st_size <= _ARCHIVE_LIMIT:
+        raise ValueError("archive exceeds the update verifier size limit")
+    digest = checksum_proof(archive)
+    with check_file(directory / canonical.checksum).open("rb") as proof:
+        if proof.read(513) != _proof_text(canonical.asset, digest).encode("ascii"):
+            raise ValueError("staged checksum is not in its canonical format")
+    _, actual_version, files = verify_archive(archive, None)
+    if actual_version != plan["build_version"]:
+        raise ValueError("distribution plan does not match the actual ZIP build")
+    expected = _expected_plan(directory, canonical, actual_version, digest, files)
+    if plan != expected:
+        raise ValueError("distribution plan does not match the staged filenames, tag, sizes or digests")
+
+    # The same consumer-side manifest/size bounds apply to the real staged
+    # file. This is a local consistency check, not a remote signature check.
+    update_version = Version.read(canonical.tag[1:])
+    if update_version is None:  # for_build already enforces this.
+        raise ValueError("invalid distribution tag")
+    candidate = Release(canonical.tag, update_version, "",
+                        Asset(canonical.asset, expected["assets"][0]["size"], digest), False)
+    verified = _local_zip(str(archive.absolute()), candidate, threading.Event())
+    if verified["files"] != files:
+        raise ValueError("packager and update verifier disagree on the staged ZIP")
+    return expected
+
+
+def stage_distribution(archive: Path, output: Path, expected_tag: str | None = None) -> dict:
+    archive = archive.absolute()
+    output = output.absolute()
+    if output.exists() or output.is_symlink():
+        raise FileExistsError("choose a new distribution folder; existing files are kept")
+    parent = output.parent.lstat()
+    if is_link(parent) or not stat.S_ISDIR(parent.st_mode):
+        raise ValueError("distribution parent must be a plain existing directory")
+    if not 0 < check_file(archive).stat().st_size <= _ARCHIVE_LIMIT:
+        raise ValueError("source archive exceeds the update verifier size limit")
+    detached = checksum_proof(archive)
+    with tempfile.TemporaryDirectory(prefix=".pixure-distribution-", dir=output.parent) as temporary:
+        ready = Path(temporary) / "ready"
+        ready.mkdir()
+        snapshot = ready / "source-snapshot.zip"
+        shutil.copyfile(check_file(archive), snapshot)
+        if file_hash(snapshot) != detached:
+            raise ValueError("source ZIP changed while staging")
+        _, version, files = verify_archive(snapshot, None)
+        if archive.name != f"Pixure-{version}-windows-x64.zip":
+            raise ValueError("use the original local build ZIP, named for its full build version")
+        canonical = Distribution.for_build(version)
+        if expected_tag is not None and expected_tag != canonical.tag:
+            raise ValueError("source build does not match the requested release tag")
+
+        snapshot.rename(ready / canonical.asset)
+        (ready / canonical.checksum).write_text(_proof_text(canonical.asset, detached), encoding="ascii", newline="\n")
+        plan = _expected_plan(ready, canonical, version, detached, files)
+        (ready / _DISTRIBUTION_PLAN).write_text(
+            json.dumps(plan, indent=2) + "\n", encoding="utf-8", newline="\n")
+        verified = preflight_distribution(ready, expected_tag=expected_tag)
+        if output.exists() or output.is_symlink():
+            raise FileExistsError("distribution folder appeared while staging; nothing was overwritten")
+        ready.rename(output)
+        return verified
 
 
 def bridge_smoke(app: Path, python: Path) -> dict:
@@ -264,6 +398,13 @@ def main() -> None:
     verify.add_argument("--archive", type=Path, required=True)
     verify.add_argument("--extract-to", type=Path, required=True, help="a new directory")
     verify.add_argument("--python", type=Path, default=Path(sys.executable))
+    stage = sub.add_parser("stage-distribution", help="produce canonical local attachments; never uploads")
+    stage.add_argument("--archive", type=Path, required=True, help="local full-build ZIP with its original checksum")
+    stage.add_argument("--output-directory", type=Path, required=True, help="a new local directory")
+    stage.add_argument("--expected-tag", help="reject a release tag that does not match the source build")
+    preflight = sub.add_parser("preflight-distribution", help="recheck a staged publication folder offline")
+    preflight.add_argument("--directory", type=Path, required=True)
+    preflight.add_argument("--expected-tag")
     parsed = args.parse_args()
     if parsed.command == "package":
         release = parsed.release.absolute()
@@ -278,13 +419,15 @@ def main() -> None:
         with hash_path.open("x", encoding="utf-8", newline="\n") as proof:
             proof.write(f"{checksum}  {output.name}\n")
         print(json.dumps({"version": parsed.version, "zip": str(output), "sha256": checksum, "files": len(sources)}))
+    elif parsed.command == "stage-distribution":
+        print(json.dumps(stage_distribution(parsed.archive, parsed.output_directory, parsed.expected_tag)))
+    elif parsed.command == "preflight-distribution":
+        print(json.dumps(preflight_distribution(parsed.directory, parsed.expected_tag)))
     else:
         archive_path = parsed.archive.absolute()
-        proof = archive_path.with_suffix(archive_path.suffix + ".sha256")
-        if not proof.is_file() or proof.read_text(encoding="utf-8").strip() != f"{file_hash(archive_path)}  {archive_path.name}":
-            raise ValueError("release zip digest does not match its detached checksum")
+        checksum_proof(archive_path)
         app, version, files = verify_archive(archive_path, parsed.extract_to.absolute())
-        if native_windows_version(app / "pixure.exe") != version:
+        if app is None or native_windows_version(app / "pixure.exe") != version:
             raise ValueError("extracted Windows executable has wrong version")
         verified = bridge_smoke(app, parsed.python.absolute())
         print(json.dumps({"version": version, "files": files, "sha256": file_hash(archive_path),

@@ -14,6 +14,8 @@ enum GalleryOption {
   hideTitles,
   hideFeature,
   hideInfo,
+  preloadAdjacent,
+  previewUpdates,
 }
 
 class GalleryLayouts extends ChangeNotifier {

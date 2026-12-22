@@ -466,7 +466,7 @@ class DownloadQueue extends ChangeNotifier {
       }
       task.owner ??= account;
       if (task.owner != null) _save();
-      task.savedFolder = await source.download(
+      final result = await source.download(
         task.work,
         directory: task.directory,
         pageIndex: task.pageIndex,
@@ -479,12 +479,13 @@ class DownloadQueue extends ChangeNotifier {
           notifyListeners();
         },
       );
+      task.savedFolder = result.folder;
       // A stop requested after the final file was committed must never delete it.
       if (task.state == DownloadState.cancelling) {
         tasks.remove(task);
       } else {
         task.state = DownloadState.saved;
-        if (task.recordHistory) {
+        if (task.recordHistory && result.allowHistory) {
           history.insert(
             0,
             DownloadRecord(

@@ -12,16 +12,17 @@ import threading
 import time
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.error import HTTPError
-from urllib.request import Request, build_opener
+from urllib.request import Request
 
 from PIL import Image
 
 from .edge_session import open_login, open_tab
 from .models import ImageItem
+from .network_routes import open_network
 from .preview_cache import PreviewCache
 from .performance import record, span, timed
 from .pixiv import (
-    PixivLoginRequired, _ID, _NoRedirect, _PIXIV, _check_cancel, _read_artwork, artwork_id,
+    PixivLoginRequired, _ID, _PIXIV, _check_cancel, _read_artwork, artwork_id,
     _settings_login_status, download_work, is_login_page, login_automatically, read_login_status,
 )
 
@@ -84,6 +85,7 @@ class PixivItem(ImageItem):
     tags: tuple[str, ...] = ()
     restricted: bool = False
     animated: bool = False
+    preload_eligible: bool = False
     page_count: int = 1
     image_url: str = ""
     fallback_url: str = ""
@@ -312,7 +314,7 @@ class PixivGallery:
                 return []
             path = "/rpc/cps.php?" + urlencode({"keyword": word, "lang": "zh"})
         request = Request(_PIXIV + path, headers={"Referer": _PIXIV + "/", "User-Agent": "Mozilla/5.0"})
-        with build_opener(_NoRedirect()).open(request, timeout=12) as response:
+        with open_network(request, timeout=12) as response:
             data = json.load(response)
         if word is None:
             rows = data["body"]["popularTags"]["illust"]
@@ -581,6 +583,7 @@ class PixivGallery:
                 path=self._cache_path(thumbnail), work_id=work, title=row.get("title") or work,
                 animated=str(row.get("illustType", row.get("illust_type"))) == "2",
                 restricted=str(row.get("xRestrict", row.get("x_restrict", 0))) != "0",
+                preload_eligible=str(row.get("xRestrict", row.get("x_restrict"))) == "0",
                 tags=tuple(tag for tag in (row.get("tags") or []) if isinstance(tag, str)),
                 bookmarked=isinstance(row["bookmarkData"], dict) if "bookmarkData" in row else None,
                 author=row.get("userName") or row.get("user_name") or "",
@@ -642,7 +645,7 @@ class PixivGallery:
         _check_cancel(cancel)
         request = Request(url, headers={"Referer": f"{_PIXIV}/", "Accept": "image/*"})
         data = bytearray()
-        with build_opener(_NoRedirect()).open(request, timeout=12) as response:
+        with open_network(request, timeout=12) as response:
             while chunk := response.read(256 * 1024):
                 _check_cancel(cancel)
                 data.extend(chunk)
@@ -688,12 +691,17 @@ class PixivGallery:
             ))
         return items
 
-    def download(self, reference, destination, progress, cancel, *, page_index=None, save_copy=False, naming=None):
+    def download(self, reference, destination, progress, cancel, *, page_index=None, save_copy=False, naming=None, include_rating=False):
         work = artwork_id(reference)
         progress(0, 0, f"正在读取 Pixiv 作品 {work}…")
         artwork = self._artwork(work, cancel)
         if getattr(artwork, "animation", None) is not None:
             raise ValueError("动图仅支持播放，暂不提供原图下载。")
         pages = artwork.pages
-        return download_work(work, destination, self.profile, progress, cancel,
-                             page_index=page_index, pages=pages, save_copy=save_copy, naming=naming)
+        folder = download_work(work, destination, self.profile, progress, cancel,
+                               page_index=page_index, pages=pages, save_copy=save_copy, naming=naming)
+        if not include_rating:
+            return folder
+        allowed = (getattr(artwork, "restricted", None) is False and
+                   not any(tag.upper() in ("R-18", "R-18G") for tag in artwork.tags))
+        return {"folder": str(folder), "allowHistory": allowed}

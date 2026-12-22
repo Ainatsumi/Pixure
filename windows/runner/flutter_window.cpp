@@ -1,10 +1,13 @@
 #include "flutter_window.h"
 
 #include <flutter/standard_method_codec.h>
+#include <shellapi.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <optional>
+#include <variant>
 
 #include "flutter/generated_plugin_registrant.h"
 #include "utils.h"
@@ -21,8 +24,8 @@ void ActivateWindow(HWND window) {
   }
 }
 
-void PickFolder(HWND owner, const wchar_t* title,
-                flutter::MethodResult<flutter::EncodableValue>& result) {
+void PickPath(HWND owner, const wchar_t* title, bool directory,
+              flutter::MethodResult<flutter::EncodableValue>& result) {
   Microsoft::WRL::ComPtr<IFileOpenDialog> picker;
   HRESULT status = CoCreateInstance(CLSID_FileOpenDialog, nullptr,
                                     CLSCTX_INPROC_SERVER,
@@ -32,8 +35,13 @@ void PickFolder(HWND owner, const wchar_t* title,
     status = picker->GetOptions(&flags);
   }
   if (SUCCEEDED(status)) {
-    status = picker->SetOptions(flags | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM |
-                                FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
+    status = picker->SetOptions(flags | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST |
+                                FOS_NOCHANGEDIR | (directory ? FOS_PICKFOLDERS :
+                                FOS_FILEMUSTEXIST | FOS_STRICTFILETYPES));
+  }
+  if (SUCCEEDED(status) && !directory) {
+    const COMDLG_FILTERSPEC zip[] = {{L"Pixure ZIP (*.zip)", L"*.zip"}};
+    status = picker->SetFileTypes(1, zip);
   }
   if (SUCCEEDED(status)) {
     picker->SetTitle(title);
@@ -43,21 +51,38 @@ void PickFolder(HWND owner, const wchar_t* title,
     result.Success();
     return;
   }
-  Microsoft::WRL::ComPtr<IShellItem> folder;
+  Microsoft::WRL::ComPtr<IShellItem> item;
   if (SUCCEEDED(status)) {
-    status = picker->GetResult(folder.GetAddressOf());
+    status = picker->GetResult(item.GetAddressOf());
   }
   PWSTR path = nullptr;
   if (SUCCEEDED(status)) {
-    status = folder->GetDisplayName(SIGDN_FILESYSPATH, &path);
+    status = item->GetDisplayName(SIGDN_FILESYSPATH, &path);
   }
   const std::string chosen = Utf8FromUtf16(path);
   CoTaskMemFree(path);
   if (FAILED(status) || chosen.empty()) {
-    result.Error("folder_picker", "Unable to select a filesystem folder.");
+    result.Error(directory ? "folder_picker" : "zip_picker", "Unable to choose a filesystem path.");
     return;
   }
   result.Success(flutter::EncodableValue(chosen));
+}
+
+bool OpenPixureRelease(HWND owner, const std::string& tag) {
+  if (tag.size() < 6 || tag.size() > 68 || tag[0] != 'v' ||
+      tag[1] < '0' || tag[1] > '9' || tag.back() == '.' ||
+      tag.find("..") != std::string::npos ||
+      !std::all_of(tag.begin(), tag.end(), [](unsigned char ch) {
+        return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+               ch == '.' || ch == '-';
+      })) {
+    return false;
+  }
+  const std::wstring url = L"https://github.com/Ainatsumi/Pixure/releases/tag/" +
+                           std::wstring(tag.begin(), tag.end());
+  return reinterpret_cast<INT_PTR>(
+             ShellExecuteW(owner, L"open", url.c_str(), nullptr, nullptr,
+                           SW_SHOWNORMAL)) > 32;
 }
 }  // namespace
 
@@ -90,11 +115,20 @@ bool FlutterWindow::OnCreate() {
   desktop_channel_->SetMethodCallHandler(
       [this](const auto& call, auto result) {
         if (call.method_name() == "pickFolder") {
-          PickFolder(GetHandle(),
-                     L"\u9009\u62e9\u56fe\u7247\u6587\u4ef6\u5939", *result);
+          PickPath(GetHandle(),
+                   L"\u9009\u62e9\u56fe\u7247\u6587\u4ef6\u5939", true, *result);
         } else if (call.method_name() == "pickDownloadFolder") {
-          PickFolder(GetHandle(),
-                     L"\u9009\u62e9\u4fdd\u5b58\u6587\u4ef6\u5939", *result);
+          PickPath(GetHandle(),
+                   L"\u9009\u62e9\u4fdd\u5b58\u6587\u4ef6\u5939", true, *result);
+        } else if (call.method_name() == "pickUpdateZip") {
+          PickPath(GetHandle(), L"\u9009\u62e9 Pixure ZIP", false, *result);
+        } else if (call.method_name() == "pixureVersion") {
+          result->Success(flutter::EncodableValue(std::string(FLUTTER_VERSION)));
+        } else if (call.method_name() == "openPixureRelease") {
+          const auto* args = call.arguments();
+          const auto* tag = args ? std::get_if<std::string>(args) : nullptr;
+          result->Success(
+              flutter::EncodableValue(tag && OpenPixureRelease(GetHandle(), *tag)));
         } else if (call.method_name() == "activate") {
           ActivateWindow(GetHandle());
           result->Success();

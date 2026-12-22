@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bridge"))
 from image_organizer.core.pixiv_gallery import PixivGallery, PixivSearchFilters
+from pixiv_bridge import serialize
 
 
 class DiscoveryTest(unittest.TestCase):
@@ -35,6 +36,18 @@ class DiscoveryTest(unittest.TestCase):
         self.assertEqual(gallery._list_items([row])[0].tags, ("風景", "Sky"))
         row.pop("tags")
         self.assertEqual(gallery._list_items([row])[0].tags, ())
+
+    def test_preload_rating_requires_explicit_general_audience(self):
+        gallery = PixivGallery(Path("."))
+        row = {"id": "123", "url": "https://i.pximg.net/img-master/example.jpg"}
+        for rating, eligible in [
+            ({}, False), ({"xRestrict": None}, False),
+            ({"xRestrict": 0}, True), ({"x_restrict": "0"}, True),
+            ({"xRestrict": 1}, False), ({"x_restrict": 2}, False),
+        ]:
+            with self.subTest(rating=rating):
+                item = gallery._list_items([{**row, **rating}])[0]
+                self.assertIs(serialize(item)["preloadEligible"], eligible)
 
 
 if __name__ == "__main__":

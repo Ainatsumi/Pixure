@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'adjacent_preview.dart';
 import 'artist_header.dart';
 import 'bookmark_action.dart';
 import 'bridge_runtime.dart';
@@ -22,6 +23,8 @@ import 'gallery_tile.dart';
 import 'gallery_scroll.dart';
 import 'gallery_layouts.dart';
 import 'local_library.dart';
+import 'network_route.dart';
+import 'network_settings.dart';
 import 'operation_cancellation.dart';
 import 'preview_cache.dart';
 import 'pixiv_history.dart';
@@ -32,7 +35,15 @@ import 'pixiv_search_field.dart';
 import 'search_filters.dart';
 import 'search_preferences.dart';
 import 'discover_dialog.dart';
+import 'update_about.dart';
+import 'update_source.dart';
 import 'viewer.dart';
+
+typedef _ArtworkContext = ({
+  GalleryFeed feed,
+  int generation,
+  List<PixivWork> works,
+});
 
 class GalleryHome extends StatefulWidget {
   const GalleryHome({
@@ -1091,7 +1102,11 @@ class _GalleryHomeState extends State<GalleryHome> {
     }
   }
 
-  Future<void> _download(PixivWork work, {int? pageIndex}) async {
+  Future<void> _download(
+    PixivWork work, {
+    int? pageIndex,
+    bool privateViewer = false,
+  }) async {
     if (!_canDownload) return;
     final destination = _session.directory ?? widget.layouts.downloadDirectory;
     if (_queue.systemDirectory == null) {
@@ -1103,7 +1118,12 @@ class _GalleryHomeState extends State<GalleryHome> {
     }
     if (!mounted || !_canDownload) return;
     _session.hideStatus = false;
-    if (!_queue.add(work, destination, pageIndex, record: !_private)) {
+    if (!_queue.add(
+      work,
+      destination,
+      pageIndex,
+      record: !privateViewer && !_private,
+    )) {
       _notice(
         '未重复加入：同一作品在此目录的待下载页码有重叠。',
         action: SnackBarAction(label: '查看队列', onPressed: _showQueue),
@@ -1278,7 +1298,12 @@ class _GalleryHomeState extends State<GalleryHome> {
     ),
   );
 
-  Widget _entryAction(GalleryEntry entry, {int? pageIndex, int pageCount = 1}) {
+  Widget _entryAction(
+    GalleryEntry entry, {
+    int? pageIndex,
+    int pageCount = 1,
+    bool privateViewer = false,
+  }) {
     if (entry is LocalImage) {
       return FilledButton.icon(
         onPressed: () => _copyEntry(entry),
@@ -1299,7 +1324,9 @@ class _GalleryHomeState extends State<GalleryHome> {
       builder: (context, _) {
         if (pageIndex == null || (pageCount == 1 && work.pageCount == 1)) {
           return FilledButton.icon(
-            onPressed: _canDownload ? () => _download(work) : null,
+            onPressed: _canDownload
+                ? () => _download(work, privateViewer: privateViewer)
+                : null,
             icon: const Icon(Icons.download_rounded),
             label: const Text('下载原图'),
           );
@@ -1311,12 +1338,18 @@ class _GalleryHomeState extends State<GalleryHome> {
           menuChildren: [
             MenuItemButton(
               onPressed: _canDownload
-                  ? () => _download(work, pageIndex: pageIndex)
+                  ? () => _download(
+                      work,
+                      pageIndex: pageIndex,
+                      privateViewer: privateViewer,
+                    )
                   : null,
               child: Text('下载当前页 · 第 ${pageIndex + 1} 页'),
             ),
             MenuItemButton(
-              onPressed: _canDownload ? () => _download(work) : null,
+              onPressed: _canDownload
+                  ? () => _download(work, privateViewer: privateViewer)
+                  : null,
               child: const Text('下载全部'),
             ),
           ],
@@ -1345,20 +1378,122 @@ class _GalleryHomeState extends State<GalleryHome> {
     );
   }
 
-  void _open(GalleryEntry work, {bool select = true, int? savedPage}) {
+  void _open(
+    GalleryEntry work, {
+    bool select = true,
+    int? savedPage,
+    _ArtworkContext? artworkContext,
+    MaterialPageRoute<void>? replace,
+    bool startImmersive = false,
+    bool privateBranch = false,
+  }) {
+    if (replace != null &&
+        (!identical(_viewerRoute, replace) || !replace.isCurrent)) {
+      return;
+    }
     var opened = true;
     _searchFocus.unfocus();
     _cancelArtworkLookup();
     if (select) _select(work);
-    var privateViewer = _private || (work is PixivWork && work.privateWork);
+    var privateViewer =
+        privateBranch || _private || (work is PixivWork && work.privateWork);
     final detailCancellation = OperationCancellation();
-    final route = MaterialPageRoute<void>(
+    final feed = _feed;
+    final revision = feed.generation;
+    final loginCheck = _session.loginCheckId;
+    final visibleContext =
+        artworkContext ??
+        (select &&
+                !_isLocal &&
+                work is PixivWork &&
+                (feed.kind == PixivFeedKind.search ||
+                    feed.kind.rankingLabel != null)
+            ? (
+                feed: feed,
+                generation: revision,
+                works: List<PixivWork>.unmodifiable(
+                  _entries.whereType<PixivWork>(),
+                ),
+              )
+            : null);
+    final currentIndex =
+        visibleContext?.works.indexWhere((entry) => entry.id == work.id) ?? -1;
+    late final MaterialPageRoute<void> route;
+    final neighbors =
+        select &&
+            work is PixivWork &&
+            !work.animated &&
+            !privateViewer &&
+            !_isLocal &&
+            !_isHistory &&
+            !_isPersonal &&
+            widget.layouts.enabled(GalleryOption.preloadAdjacent)
+        ? adjacentPreviews(_entries, work)
+        : const <PixivImageRef>[];
+    final warmup = neighbors.isEmpty
+        ? null
+        : AdjacentPreviewWarmup(
+            widget.source,
+            neighbors,
+            () =>
+                mounted &&
+                route.isCurrent &&
+                !privateViewer &&
+                !_private &&
+                !_session.loggingIn &&
+                _session.loginCheckId == loginCheck &&
+                identical(_feed, feed) &&
+                feed.generation == revision &&
+                widget.layouts.enabled(GalleryOption.preloadAdjacent),
+          );
+    ValueChanged<bool>? artworkInDirection(int delta) {
+      final view = visibleContext;
+      final targetIndex = currentIndex + delta;
+      if (view == null ||
+          currentIndex == -1 ||
+          targetIndex < 0 ||
+          targetIndex >= view.works.length) {
+        return null;
+      }
+      final target = view.works[targetIndex];
+      return (immersive) {
+        if (!mounted ||
+            !identical(_viewerRoute, route) ||
+            !route.isCurrent ||
+            _loggingIn ||
+            _isLocal ||
+            !identical(_feed, view.feed) ||
+            _feed.generation != view.generation ||
+            _prefs.hidden(target)) {
+          return;
+        }
+        warmup?.cancel();
+        detailCancellation.cancel();
+        // Replace only the viewer. The underlying list retains its controller,
+        // selection, filters and scroll offset through any number of switches.
+        _open(
+          target,
+          select: false,
+          artworkContext: view,
+          replace: route,
+          startImmersive: immersive,
+          privateBranch: privateViewer,
+        );
+      };
+    }
+
+    route = MaterialPageRoute<void>(
       settings: RouteSettings(arguments: work),
       builder: (context) => ArtworkViewer(
         animationSource: widget.source is UgoiraSource
             ? widget.source as UgoiraSource
             : null,
         work: work,
+        onPreviewReady: warmup?.start,
+        onCovered: warmup?.cancel,
+        onPreviousArtwork: artworkInDirection(-1),
+        onNextArtwork: artworkInDirection(1),
+        startImmersive: startImmersive,
         resumePage: (details) => privateViewer
             ? 0
             : savedPage ??
@@ -1366,7 +1501,9 @@ class _GalleryHomeState extends State<GalleryHome> {
                   _session.history.lastPage(details.id) ??
                   0,
         onViewed: (details, page) {
-          if (!privateViewer) unawaited(_recordVisit(details, page, opened));
+          if (!privateViewer && !detailCancellation.cancelled) {
+            unawaited(_recordVisit(details, page, opened));
+          }
           opened = false;
         },
         loadPages: () async {
@@ -1399,7 +1536,10 @@ class _GalleryHomeState extends State<GalleryHome> {
                     .toList(),
               );
             } catch (error) {
-              if (mounted && error is PixivException && error.requiresLogin) {
+              if (mounted &&
+                  !detailCancellation.cancelled &&
+                  error is PixivException &&
+                  error.requiresLogin) {
                 _requireLogin();
               }
               rethrow;
@@ -1417,8 +1557,12 @@ class _GalleryHomeState extends State<GalleryHome> {
             thumbnails: <GalleryPicture>[],
           );
         },
-        buildAction: (page, count) =>
-            _entryAction(work, pageIndex: page, pageCount: count),
+        buildAction: (page, count) => _entryAction(
+          work,
+          pageIndex: page,
+          pageCount: count,
+          privateViewer: privateViewer,
+        ),
         laterAction: (details, page) => privateViewer
             ? const SizedBox.shrink()
             : ListenableBuilder(
@@ -1448,11 +1592,17 @@ class _GalleryHomeState extends State<GalleryHome> {
             : null,
       ),
     );
+    final navigator = Navigator.of(context);
     _viewerRoute = route;
+    final finished = replace == null
+        ? navigator.push<void>(route)
+        : navigator.pushReplacement<void, void>(route);
     unawaited(
-      Navigator.of(context).push(route).whenComplete(() {
+      finished.whenComplete(() {
+        warmup?.cancel();
         detailCancellation.cancel();
-        if (identical(_viewerRoute, route)) _viewerRoute = null;
+        if (!identical(_viewerRoute, route)) return;
+        _viewerRoute = null;
         _resumeAccountFeedAfterNavigation();
       }),
     );
@@ -1704,6 +1854,37 @@ class _GalleryHomeState extends State<GalleryHome> {
     );
   }
 
+  void _networkSettings() {
+    final source = widget.source;
+    if (source is! NetworkSettingsSource) return;
+    showDialog<void>(
+      context: context,
+      builder: (_) => NetworkSettings(
+        source: source as NetworkSettingsSource,
+        loginNotice: () => _session.loginRequired
+            ? '最近已确认：Pixiv 会话需重新登录。网络检测不会改变登录状态。'
+            : switch (_session.loginStatus) {
+                PixivLoginStatus.signedIn => '最近已确认：Pixiv 已登录。',
+                PixivLoginStatus.signedOut => '最近已确认：未登录 Pixiv。',
+                _ => 'Pixiv 登录状态尚未确认。',
+              },
+      ),
+    );
+  }
+
+  void _about() {
+    final source = widget.source;
+    if (source is! UpdateSource) return;
+    showDialog<void>(
+      context: context,
+      builder: (_) => UpdateAbout(
+        source: source as UpdateSource,
+        layouts: widget.layouts,
+        desktop: _desktop,
+      ),
+    );
+  }
+
   void _settings() {
     showDialog<void>(
       context: context,
@@ -1714,6 +1895,18 @@ class _GalleryHomeState extends State<GalleryHome> {
           Navigator.pop(context);
           _editDirectory();
         },
+        about: widget.source is UpdateSource
+            ? () {
+                Navigator.pop(context);
+                _about();
+              }
+            : null,
+        network: widget.source is NetworkSettingsSource
+            ? () {
+                Navigator.pop(context);
+                _networkSettings();
+              }
+            : null,
         runtime: widget.source is RuntimeDiagnosticsSource
             ? () {
                 Navigator.pop(context);

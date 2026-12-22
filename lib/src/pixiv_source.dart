@@ -1,6 +1,7 @@
 import 'gallery_entry.dart';
 import 'operation_cancellation.dart';
 
+typedef DownloadResult = ({String folder, bool allowHistory});
 typedef Json = Map<String, dynamic>;
 typedef PixivImageRef = ({String url, String fallback});
 
@@ -24,6 +25,7 @@ class PixivWork extends GalleryEntry {
     this.bookmarked,
     this.restricted = false,
     this.animated = false,
+    this.preloadEligible = false,
     this.authorId = '',
     this.tags = const [],
     this.thumbnailUrl = '',
@@ -37,6 +39,7 @@ class PixivWork extends GalleryEntry {
       title: json['title'] as String,
       author: json['author'] as String,
       animated: json['animated'] == true,
+      preloadEligible: json['preloadEligible'] == true,
       restricted: json['restricted'] == true,
       bookmarked: json['bookmarked'] as bool?,
       authorId: json['authorId'] as String? ?? '',
@@ -61,6 +64,8 @@ class PixivWork extends GalleryEntry {
   final bool? bookmarked;
   final bool restricted;
   final bool animated;
+  // List metadata explicitly marks the work safe for speculative preview.
+  final bool preloadEligible;
   bool get privateWork =>
       restricted ||
       tags.any((tag) => const {'R-18', 'R-18G'}.contains(tag.toUpperCase()));
@@ -286,7 +291,7 @@ abstract interface class PixivSource {
     bool foreground = false,
     OperationCancellation? cancellation,
   });
-  Future<String> download(
+  Future<DownloadResult> download(
     PixivWork work, {
     String? directory,
     int? pageIndex,

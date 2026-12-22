@@ -38,6 +38,17 @@ python -B scripts/release.py verify --archive build/local-pixure.zip --extract-t
 
 先按上游发布页核对两个下载文件的 SHA-256，再在一次性位置用 python -B scripts/prepare_runtime.py --python-zip <ZIP> --pillow-wheel <WHL> --output <新目录> 离线展开。这一步保持 _pth 隔离，只加入包内 packages 路径；没有运行 pip 或修改系统。CPython ZIP 的 SHA-256 为 52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964，Pillow wheel 为 f7cbb7a64e7ec664775195e4f81923bc8a93d9451b963f844e59118f63147a7a。随后将新目录传给打包器的 --embedded-python；验证器会使用 ZIP 中同一解释器做桥接握手。
 
+## 生成标准发布附件（离线，不上传）
+
+本地试用版保留 `+构建号` 的 ZIP 名，例如 `Pixure-0.1.0-beta.12+25-windows-x64.zip`。准备标准发布附件时，传入试用 ZIP 和同目录下现有的校验旁车。阶段命令核对源旁车与 ZIP、验证内容，然后在尚不存在的目录生成 `Pixure-0.1.0-beta.12-windows-x64.zip`、同名 `.sha256` 和 `pixure-release-plan.json`。复制前后 ZIP 字节一致，包内原生版本仍带构建号。标签与附件名从包内版本推导，不能为别的版本复用。
+
+```powershell
+python -B scripts/release.py stage-distribution --archive "build/Pixure-0.1.0-beta.12+25-windows-x64.zip" --output-directory build/pixure-distribution --expected-tag v0.1.0-beta.12
+python -B scripts/release.py preflight-distribution --directory build/pixure-distribution --expected-tag v0.1.0-beta.12
+```
+
+预检会比对实际文件名、旁车内容、预计的官方附件 URL、大小、摘要和包内文件，并用客户端的只读核验规则再检查一次。仅 ZIP 和旁车是候选发布附件；本地清单明确标记未发布。两个命令都不访问 GitHub、不解压、不运行程序、不签名或上传。实际发布仍需另行核对远程附件与 GitHub 提供的摘要。
+
 ## 干净 Windows 验收
 
 使用没有 Flutter、Visual Studio 的 Windows 10/11 x64 虚拟机或实体机，配置应用依赖或使用含运行时的包。核对两个版本的 ZIP 摘要并分别解压。从仓库复制 scripts/check_install.ps1 和 scripts/smoke_windows.py 到同一目录，以 -BeforeBundle、-AfterBundle、-ProbeRoot、-Python 指定两个解压文件夹、一个尚不存在的临时目录和一个可用 Python 完整路径。用 -RequireBundledAfter 还能验证新版在无外部 Python 指定时确实启动包内解释器。测试会使用隔离资料，验收启动、升级、未知文件保护、卸载和资料哈希。

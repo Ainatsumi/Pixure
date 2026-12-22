@@ -14,6 +14,7 @@ class GalleryImage extends StatefulWidget {
     this.decodeWidth,
     this.showErrors = false,
     this.foreground = false,
+    this.onFrameReady,
     super.key,
   });
 
@@ -22,6 +23,7 @@ class GalleryImage extends StatefulWidget {
   final int? decodeWidth;
   final bool showErrors;
   final bool foreground;
+  final VoidCallback? onFrameReady;
 
   @override
   State<GalleryImage> createState() => _GalleryImageState();
@@ -116,8 +118,11 @@ class _GalleryImageState extends State<GalleryImage> {
                 final request = _request;
                 if (widget.foreground) {
                   WidgetsBinding.instance.addPostFrameCallback((_) {
-                    if (mounted && identical(_request, request)) {
+                    if (mounted &&
+                        widget.foreground &&
+                        identical(_request, request)) {
                       LoadingPerformance.current.largeImage(latency);
+                      widget.onFrameReady?.call();
                     }
                   });
                 }

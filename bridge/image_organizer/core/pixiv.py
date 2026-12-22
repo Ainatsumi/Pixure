@@ -13,13 +13,14 @@ import tempfile
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import Request
 
 from PIL import Image
 
 from .performance import record
 from .edge_session import monitor_login, open_tab
 from .library import IMAGE_EXTS
+from .network_routes import open_network
 
 _PIXIV = "https://www.pixiv.net"
 _ACCOUNT_SETTINGS = f"{_PIXIV}/setting_user.php"
@@ -308,16 +309,11 @@ def _original_page(page: dict, work: str, index: int) -> _Page:
                  page.get("preview") or "", page.get("thumbnail") or "")
 
 
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 def _download(page: _Page, destination: Path, cancel) -> None:
     filename = page.filename
     request = Request(page.url, headers={"Referer": f"{_PIXIV}/", "Accept": "image/*"})
     try:
-        with build_opener(_NoRedirect()).open(request, timeout=15) as response, destination.open("xb") as out:
+        with open_network(request, timeout=15) as response, destination.open("xb") as out:
             if response.status != 200 or not response.headers.get_content_type().startswith("image/"):
                 raise OSError(f"Pixiv 返回了无效图片：{filename}")
             while chunk := response.read(256 * 1024):

@@ -14,12 +14,14 @@ class MangaReader extends StatefulWidget {
     required this.aspects,
     required this.page,
     required this.onChanged,
+    this.onFrameReady,
   });
 
   final List<GalleryPicture> pages;
   final List<double> aspects;
   final int page;
   final ValueChanged<int> onChanged;
+  final VoidCallback? onFrameReady;
 
   @override
   State<MangaReader> createState() => MangaReaderState();
@@ -165,6 +167,7 @@ class MangaReaderState extends State<MangaReader> {
                   child: GalleryImage(
                     picture: widget.pages[i],
                     foreground: i == widget.page,
+                    onFrameReady: widget.onFrameReady,
                     fit: BoxFit.contain,
                     showErrors: true,
                   ),

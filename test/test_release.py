@@ -2,11 +2,13 @@ import hashlib
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 import zipfile
 
 from scripts import release
+from image_organizer.core import update_checks
 from bridge.image_organizer.config import default_home
 
 
@@ -97,6 +99,82 @@ class ReleaseBundleTest(unittest.TestCase):
             result = release.gather(stage, stage, None, embedded, system_vcrt=True)
         self.assertIn("runtime/python/python.exe", result)
         self.assertNotIn("runtime/python/VCRUNTIME140_1.DLL", result)
+
+    def distribution_fixture(self):
+        trial = self.home / (self.name + ".zip")
+        release.write_archive(trial, self.version, self.fixture())
+        sha = release.file_hash(trial)
+        sidecar = trial.with_suffix(".zip.sha256")
+        sidecar.write_bytes(f"{sha}  {trial.name}\n".encode("ascii"))
+        return trial, sidecar, sha
+
+    def test_canonical_stage_keeps_previous_full_build_and_passes_consumer_preflight(self):
+        trial, existing_proof, sha = self.distribution_fixture()
+        original_proof = existing_proof.read_bytes()
+        shipped = self.home / "staged"
+        with patch.object(release, "bridge_smoke", side_effect=AssertionError("never execute staged content")):
+            plan = release.stage_distribution(trial, shipped, "v0.1.0-beta.9.1")
+            self.assertEqual(release.preflight_distribution(shipped, "v0.1.0-beta.9.1"), plan)
+        self.assertEqual(plan["build_version"], self.version)
+        self.assertTrue(plan["staged_only"])
+        self.assertFalse(plan["published"])
+        self.assertTrue(plan["prerelease"])
+        asset, checksum = plan["assets"]
+        canonical = "Pixure-0.1.0-beta.9.1-windows-x64.zip"
+        self.assertEqual(asset["name"], canonical)
+        self.assertEqual(checksum["name"], canonical + ".sha256")
+        self.assertEqual((shipped / canonical).read_bytes(), trial.read_bytes())
+        self.assertEqual((shipped / checksum["name"]).read_bytes(), f"{sha}  {canonical}\n".encode())
+        self.assertEqual(existing_proof.read_bytes(), original_proof)
+        self.assertEqual(release.file_hash(trial), sha)
+        self.assertEqual(set(p.name for p in shipped.iterdir()),
+                         {canonical, checksum["name"], "pixure-release-plan.json"})
+
+        # Simulate the GitHub upload result only in this fixture; the stage
+        # itself never claims that the files have been uploaded.
+        row = {
+            "tag_name": plan["tag_name"], "html_url": plan["expected_release_page"],
+            "draft": False, "prerelease": True, "body": "",
+            "assets": [{"state": "uploaded", "name": a["name"], "size": a["size"],
+                        "digest": a["digest"], "browser_download_url": a["expected_browser_download_url"]}
+                       for a in plan["assets"]],
+        }
+        client = update_checks.Updates()
+        stop = threading.Event()
+        with patch.object(update_checks, "_read_page", return_value=([row], False)):
+            result = client.check("0.1.0-beta.9+10", True, stop)
+        self.assertEqual(result["status"], "update")
+        self.assertTrue(result["release"]["asset"]["checkable"])
+        verified = client.verify(str(shipped / canonical), row["tag_name"], stop)
+        self.assertEqual(verified["sha256"], sha)
+
+    def test_mismatch_or_tamper_never_creates_or_reuses_an_output_folder(self):
+        trial, proof, sha = self.distribution_fixture()
+        target = self.home / "destination"
+        with self.assertRaisesRegex(ValueError, "requested release tag"):
+            release.stage_distribution(trial, target, "v0.1.0-beta.9.2")
+        self.assertFalse(target.exists())
+        proof.write_bytes(f"{sha}  renamed.zip\n".encode())
+        with self.assertRaisesRegex(ValueError, "detached checksum"):
+            release.stage_distribution(trial, target)
+        self.assertFalse(target.exists())
+        proof.write_bytes(f"{sha}  {trial.name}\n".encode())
+        plan = release.stage_distribution(trial, target)
+        planned = target / "pixure-release-plan.json"
+        original = planned.read_bytes()
+        plan["assets"][0]["expected_browser_download_url"] = "https://untrusted.test/a.zip"
+        planned.write_text(json.dumps(plan), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "does not match the staged"):
+            release.preflight_distribution(target)
+        with self.assertRaises(FileExistsError):
+            release.stage_distribution(trial, target)
+        planned.write_bytes(original)
+        zip_path = target / plan["assets"][0]["name"]
+        body = zip_path.read_bytes()
+        zip_path.write_bytes(bytes([body[0] ^ 1]) + body[1:])
+        with self.assertRaisesRegex(ValueError, "detached checksum"):
+            release.preflight_distribution(target)
+        self.assertEqual(release.file_hash(trial), sha)
 
     def test_native_bundle_has_no_user_data_by_default(self):
         runtime_home = str(self.home/"isolation")

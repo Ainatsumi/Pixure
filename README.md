@@ -2,7 +2,29 @@
 
 Pixure 的独立 Windows 客户端，支持 Pixiv 在线浏览和本地图库。
 
-## 下载与本地管理（本地 Beta 11）
+## 在大图中切换作品（Beta 12）
+
+从 Pixiv 搜索或榜单的作品卡片打开大图后，点「上一部作品／下一部作品」，或按 `Alt + ← / →`，可在打开时已经加载且通过筛选的作品之间切换。不需要开启预加载。左右方向键仍在当前作品内翻页。返回图库会回到原来的筛选和滚动位置，不会为了切作品自动加载下一批。
+
+## 手动更新与包核验（Beta 12）
+
+在「设置 → 关于」点「检查更新」。默认仅检查正式版，可手动打开「包含预发行版」；只有点击时才读取 [Pixure 的官方 GitHub 发布列表](https://github.com/Ainatsumi/Pixure/releases)。找到较新版本后，可查看更新说明，到官方发布页手动下载 Windows x64 ZIP。
+
+已有 ZIP 时，可在同一版本检查结果中点「核验本地 ZIP」。程序按 [GitHub 发布 API 的附件摘要](https://docs.github.com/en/rest/releases/releases#list-releases) 核对大小与 SHA-256，再只读核对包内版本及文件清单。缺少官方摘要或核验失败时不要使用该包；成功也不等于验证了独立发布者签名。不会自动下载安装或执行文件。
+
+保留旧目录，在新目录完整解压再手动运行新版。新版异常时先彻底退出，再运行原来的旧版；这不会回滚两版共用的图库、登录或其他资料。
+
+## 网络与代理（Beta 12）
+
+进入「设置 → 网络」选择跟随系统（默认）、直连或手动代理。手动代理只接受无认证的 HTTP 地址，例如 `127.0.0.1:8080`；不支持 SOCKS 或 PAC 地址。不会改变 Windows 或常用浏览器，也不会清空浏览和下载记录。新请求使用保存后的设置，已经开始的请求不切换；如专用 Edge 登录窗没关，关闭后重开。
+
+跟随系统时，Edge 走 Windows／组织规则，Python 使用它可识别的 Windows 或环境代理，不执行 PAC 脚本。「检测连接」测试当前草稿，不自动保存；由 Python 对三个公开服务发送 HEAD 请求，不启动 Edge、不带 Cookie、不跟随重定向。结果不是登录检测或更新检查，Edge 的 PAC 或组织规则也可能使其表现不同。复制结果不含代理地址、凭据、本地路径及作品信息。坏代理可点「恢复默认」后重试，离线仍可浏览本地图库。
+
+## 相邻作品预加载（Beta 12）
+
+在「设置」开启「预加载相邻作品」后，从普通 Pixiv 列表打开作品，Pixure 会在当前大图显示后，后台按顺序把前后相邻的标准全年龄单页预览放入已有缓存。只有作品列表明确标为全年龄且预览地址受支持时才尝试；不会打开作品页、下载原图或填写浏览历史。退出查看器会停止本次预取，私密浏览、个人列表、历史和 ID 直达不启用。默认关闭；流量有限时可保持关闭。
+
+## 下载与本地管理（Beta 11）
 
 - 在 Pixiv 图库右上角点击布局按钮旁的「批量下载」，勾选作品或全选已加载的静态作品，点击「加入队列」。多页作品会下载全部页，动图暂不支持下载。
 - 打开「下载队列 → 历史与命名」。例如填写 `{author} - {title}_{id}_第{page}页` 并保存。自定义模板须包含从 1 开始的 `{page}`，自动保留扩展名，留空沿用原文件名。每部作品仍放在 ID 子目录，修改模板只影响新任务。
@@ -10,7 +32,7 @@ Pixure 的独立 Windows 客户端，支持 Pixiv 在线浏览和本地图库。
 - 「本地图库 → 下载图库」打开当前下载目录。离线搜索匹配路径、文件名，并按历史记录匹配作品目录的标题、作者和 ID。移动目录或清空历史后仍能按路径查找。
 - 「跨目录查重」可以扫描当前目录及子目录，也可以再选择一个目录。按文件内容分组，不识别重新压缩或改尺寸的相似图。结果只供预览，关闭窗口可停止扫描。
 
-## 个人中心（本地 Beta 10）
+## 个人中心（Beta 10）
 
 点击左侧头像图标或右上角账号菜单进入个人中心。在图库右键作品，或点击看图页底部的时钟，即可加入「稍后再看」。再次打开会回到上次阅读的页码。列表和统计按账号保存在本机，游客单独保存，最近浏览由本机账号共用。
 
@@ -18,7 +40,7 @@ Pixure 的独立 Windows 客户端，支持 Pixiv 在线浏览和本地图库。
 
 ## Windows 测试版
 
-从 [GitHub Releases](https://github.com/Ainatsumi/Pixure/releases) 下载 Windows x64 ZIP 并完整解压，在解压目录运行 `pixure.exe`。旧版或不含 Python 的 ZIP 需要本机安装 Python 3.10 或更新版本及 Pillow；在线访问需要 Microsoft Edge。Beta 9.1 公开包自带 Python 与 Pillow；若系统缺少 Microsoft Visual C++ x64 运行库，请先从 [微软官方站点](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170) 安装。需要补装 Pillow 时可在解压目录运行 `python -m pip install -r requirements.txt` 安装 Pillow。
+从 [GitHub Releases](https://github.com/Ainatsumi/Pixure/releases) 下载 Windows x64 ZIP 并完整解压，在解压目录运行 `pixure.exe`。旧版或不含 Python 的 ZIP 需要本机安装 Python 3.10 或更新版本及 Pillow；在线访问需要 Microsoft Edge。Beta 12 Windows x64 包自带 Python 与 Pillow；若系统缺少 Microsoft Visual C++ x64 运行库，请先从 [微软官方站点](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170) 安装。需要补装 Pillow 时可在解压目录运行 `python -m pip install -r requirements.txt` 安装 Pillow。
 
 各版本的功能变更和验证记录见[更新报告](CHANGELOG.md)。
 

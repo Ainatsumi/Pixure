@@ -31,6 +31,11 @@ class ArtworkViewer extends StatefulWidget {
     this.resumePage,
     this.showInfo = true,
     this.onViewed,
+    this.onPreviewReady,
+    this.onCovered,
+    this.onPreviousArtwork,
+    this.onNextArtwork,
+    this.startImmersive = false,
     this.bookmarkAction,
     this.laterAction,
     this.onReauthenticate,
@@ -46,6 +51,9 @@ class ArtworkViewer extends StatefulWidget {
   final int Function(PixivWork)? resumePage;
   final bool showInfo;
   final void Function(PixivWork, int)? onViewed;
+  final VoidCallback? onPreviewReady, onCovered;
+  final ValueChanged<bool>? onPreviousArtwork, onNextArtwork;
+  final bool startImmersive;
   final Widget Function(PixivWork work)? bookmarkAction;
   final Widget Function(PixivWork work, int page)? laterAction;
   final Future<bool> Function()? onReauthenticate;
@@ -86,7 +94,16 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
   @override
   void initState() {
     super.initState();
+    _immersive = widget.startImmersive;
     _pages = _loadPages();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (widget.onCovered != null && ModalRoute.isCurrentOf(context) == false) {
+      widget.onCovered!();
+    }
   }
 
   Future<ArtworkViewContent> _loadPages() async {
@@ -110,6 +127,7 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
 
   @override
   void dispose() {
+    widget.onCovered?.call();
     _zoom.dispose();
     _keyboard.dispose();
     if (_content != null) _thumbnails.dispose();
@@ -261,6 +279,7 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
             child: GalleryImage(
               picture: picture ?? content.pictures[_page],
               foreground: true,
+              onFrameReady: widget.onPreviewReady,
               fit: BoxFit.contain,
               showErrors: true,
             ),
@@ -480,6 +499,20 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
                 : widget.work.subtitle;
             return CallbackShortcuts(
               bindings: {
+                if (widget.onPreviousArtwork case final previous?)
+                  const SingleActivator(
+                    LogicalKeyboardKey.arrowLeft,
+                    alt: true,
+                    includeRepeats: false,
+                  ): () =>
+                      previous(_immersive),
+                if (widget.onNextArtwork case final next?)
+                  const SingleActivator(
+                    LogicalKeyboardKey.arrowRight,
+                    alt: true,
+                    includeRepeats: false,
+                  ): () =>
+                      next(_immersive),
                 if (details?.animated == true)
                   const SingleActivator(LogicalKeyboardKey.space): () =>
                       _animation.currentState?.toggle(),
@@ -651,6 +684,8 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
                                               aspects:
                                                   snapshot.requireData.aspects,
                                               page: _page,
+                                              onFrameReady:
+                                                  widget.onPreviewReady,
                                               onChanged: (index) =>
                                                   _pageChanged(index, details),
                                             )
@@ -768,6 +803,36 @@ class _ArtworkViewerState extends State<ArtworkViewer> {
                               '${widget.work.subtitle.isEmpty ? '' : ' · ${widget.work.subtitle}'}',
                               style: theme.textTheme.labelMedium,
                             ),
+                          ),
+                        if (!_immersive &&
+                            (widget.onPreviousArtwork != null ||
+                                widget.onNextArtwork != null))
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Tooltip(
+                                message: 'Alt + ←',
+                                child: TextButton.icon(
+                                  onPressed: widget.onPreviousArtwork == null
+                                      ? null
+                                      : () => widget.onPreviousArtwork!(
+                                          _immersive,
+                                        ),
+                                  icon: const Icon(Icons.skip_previous_rounded),
+                                  label: const Text('上一部作品'),
+                                ),
+                              ),
+                              Tooltip(
+                                message: 'Alt + →',
+                                child: TextButton.icon(
+                                  onPressed: widget.onNextArtwork == null
+                                      ? null
+                                      : () => widget.onNextArtwork!(_immersive),
+                                  icon: const Icon(Icons.skip_next_rounded),
+                                  label: const Text('下一部作品'),
+                                ),
+                              ),
+                            ],
                           ),
                         if (!_immersive) widget.status,
                       ],

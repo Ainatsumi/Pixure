@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from contextlib import contextmanager
 
+from .network_routes import active_route
 from .performance import record
 import hashlib
 from http.client import HTTPConnection
@@ -48,6 +49,7 @@ def _edge_args(profile: Path) -> list[str]:
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-background-mode",
+        *active_route().edge_args(),
     ]
 
 

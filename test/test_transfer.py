@@ -35,8 +35,7 @@ class TransferTest(unittest.TestCase):
         stream.headers["Content-Type"] = "image/jpeg"
         if length is not None:
             stream.headers["Content-Length"] = str(length)
-        with patch.object(pixiv, "build_opener") as opener:
-            opener.return_value.open.return_value = stream
+        with patch.object(pixiv, "open_network", return_value=stream):
             pixiv.download_work("12345", self.root, self.root, pages=[self.page, self.page],
                                 page_index=1, save_copy=copy,
                                 on_progress=lambda n, *_: self.progress.append(n))
@@ -104,6 +103,17 @@ class TransferTest(unittest.TestCase):
         self.path.write_bytes(self.raw)
         self.download(self.raw)
         self.download(b"")  # verified receipt avoids a second transfer
+
+    def test_final_rating_controls_download_history(self):
+        gallery = PixivGallery.__new__(PixivGallery)
+        gallery.profile = self.root
+        for restricted, tags, allowed in ((True, (), False), (False, ("r-18",), False),
+                                          (False, (), True), (None, (), False)):
+            gallery._artwork = Mock(return_value=Mock(
+                animation=None, restricted=restricted, tags=tags, pages=[self.page]))
+            with patch("image_organizer.core.pixiv_gallery.download_work", return_value=self.root):
+                result = gallery.download("12345", self.root, Mock(), None, include_rating=True)
+                self.assertEqual(result, {"folder": str(self.root), "allowHistory": allowed})
 
     def test_refresh_only_requested_cache(self):
         gallery = PixivGallery(self.root)

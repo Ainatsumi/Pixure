@@ -13,10 +13,12 @@ import 'package:pixure/src/search_preferences.dart';
 import 'package:pixure/src/download_queue.dart';
 import 'package:pixure/src/gallery_layouts.dart';
 import 'package:pixure/src/local_library.dart';
+import 'package:pixure/src/network_route.dart';
 import 'package:pixure/src/operation_cancellation.dart';
 import 'package:pixure/src/manga_reader.dart';
 import 'package:pixure/src/pixiv_history.dart';
 import 'package:pixure/src/pixiv_source.dart';
+import 'package:pixure/src/update_source.dart';
 
 const work = PixivWork(
   id: '12345',
@@ -278,7 +280,7 @@ class _FixtureSource implements PixivSource, LocalLibrary {
   final imageRequests = <String>[];
 
   @override
-  Future<String> download(
+  Future<DownloadResult> download(
     PixivWork value, {
     String? directory,
     int? pageIndex,
@@ -299,15 +301,20 @@ class _FixtureSource implements PixivSource, LocalLibrary {
       total: total,
       folder: folder,
     ));
-    if (attempt == null) return folder;
-    return await (cancellation == null
-        ? attempt.future
-        : Future.any([
-            attempt.future,
-            cancellation.whenCancelled.then<String>(
-              (_) => throw const PixivException('测试下载已取消', code: 'cancelled'),
-            ),
-          ]));
+    final saved = attempt == null
+        ? folder
+        : await (cancellation == null
+              ? attempt.future
+              : Future.any([
+                  attempt.future,
+                  cancellation.whenCancelled.then<String>(
+                    (_) => throw const PixivException(
+                      '测试下载已取消',
+                      code: 'cancelled',
+                    ),
+                  ),
+                ]));
+    return (folder: saved, allowHistory: !restrictedDetail);
   }
 }
 
@@ -316,6 +323,214 @@ Future<void> _chooseRanking(WidgetTester tester, String label) async {
   await tester.pumpAndSettle();
   await tester.tap(find.text(label).hitTestable());
   await tester.pumpAndSettle();
+}
+
+class _WorkNavigationFixture extends _FixtureSource {
+  int count = 34;
+  int blocked = 12;
+  int manga = 13;
+  static const _base = 'https://i.pximg.net';
+  static const _date = '/img/2026/12/12/12/12/12';
+
+  static String id(int index) => '${400000 + index}';
+
+  PixivWork row(int index, {int page = 0, bool detail = false}) {
+    final file = '$_date/${id(index)}_p${page}_master1200.jpg';
+    final cropped = '$_base/c/480x960/img-master$file';
+    return PixivWork(
+      id: id(index),
+      title: '导航样例 $index',
+      author: '样例作者',
+      authorId: '302',
+      width: 640,
+      height: 640,
+      pageCount: index == manga ? 3 : 1,
+      tags: index == blocked ? ['fixture-blocked'] : const [],
+      cover: (url: detail ? '$_base/img-master$file' : cropped, fallback: ''),
+      thumbnailUrl: cropped,
+      preloadEligible: true,
+    );
+  }
+
+  @override
+  Future<PixivBatch> works(
+    String query,
+    int page, {
+    required PixivFeedKind kind,
+    PixivSearchFilters filters = defaultPixivSearchFilters,
+    OperationCancellation? cancellation,
+  }) async {
+    feedRequests.add((kind, query, page));
+    return (
+      works: [
+        if (page == 1)
+          for (var index = 0; index < count; index++) row(index),
+      ],
+      more: page == 1,
+    );
+  }
+
+  @override
+  Future<PixivArtwork> details(
+    PixivWork work, {
+    OperationCancellation? cancellation,
+  }) async {
+    pageRequests.add(work.id);
+    final index = int.parse(work.id) - 400000;
+    return (
+      work: work,
+      pages: [
+        for (var page = 0; page < work.pageCount; page++)
+          row(index, detail: true, page: page),
+      ],
+    );
+  }
+}
+
+class _UpdateFixture extends _FixtureSource implements UpdateSource {
+  static const sample = UpdateRelease(
+    tag: 'v0.1.0-beta.13',
+    version: '0.1.0-beta.13',
+    prerelease: true,
+    notes: 'Synthetic release notes',
+    immutable: false,
+    asset: UpdateAsset('Pixure-0.1.0-beta.13-windows-x64.zip', 123456, true),
+  );
+  final checks = <(String, bool)>[];
+  final verifications = <(String, String)>[];
+  UpdateCheck report = const UpdateCheck(UpdateStatus.update, sample);
+  PixivException? checkError;
+  PixivException? verifyError;
+  OperationCancellation? lastCheck;
+  Completer<UpdateCheck>? pending;
+
+  @override
+  Future<UpdateCheck> checkUpdates(
+    String current,
+    bool includePreviews,
+    OperationCancellation cancellation,
+  ) async {
+    checks.add((current, includePreviews));
+    lastCheck = cancellation;
+    if (checkError case final error?) throw error;
+    if (pending case final wait?) return wait.future;
+    return report;
+  }
+
+  @override
+  Future<UpdateVerification> verifyUpdate(
+    String tag,
+    String localZip,
+    OperationCancellation cancellation,
+  ) async {
+    verifications.add((tag, localZip));
+    if (verifyError case final error?) throw error;
+    return (
+      files: 17,
+      sha256:
+          '10a9f77c7e6d5453b459a66f703b7029c40da1e7d8eb435e8a745caaaaabdb01',
+    );
+  }
+}
+
+class _NetworkFixture extends _FixtureSource implements NetworkSettingsSource {
+  NetworkRoute stored = const NetworkRoute(NetworkMode.system);
+  final drafts = <NetworkRoute>[];
+  final saves = <NetworkRoute>[];
+  OperationCancellation? lastCheck;
+  Completer<List<NetworkCheck>>? wait;
+  final checks = const [
+    NetworkCheck(NetworkTarget.pixiv, NetworkStatus.reachable, 92, 204),
+    NetworkCheck(NetworkTarget.images, NetworkStatus.proxyError, 11, null),
+    NetworkCheck(NetworkTarget.github, NetworkStatus.timeout, 5001, null),
+  ];
+
+  @override
+  Future<NetworkRoute> networkRoute() async => stored;
+
+  @override
+  Future<NetworkRoute> saveNetworkRoute(NetworkRoute route) async {
+    saves.add(route);
+    return stored = route;
+  }
+
+  @override
+  Future<List<NetworkCheck>> checkNetwork(
+    NetworkRoute route,
+    OperationCancellation cancellation,
+  ) async {
+    drafts.add(route);
+    lastCheck = cancellation;
+    if (wait case final pending?) return pending.future;
+    return checks;
+  }
+}
+
+class _AdjacentFixture extends _FixtureSource {
+  static const _base = 'https://i.pximg.net';
+  static const _date = '/img/2026/12/01/02/03/04';
+  final large = <(String, bool, OperationCancellation?)>[];
+  final foregroundGate = Completer<String>();
+  Completer<String>? neighborGate;
+  static String get _file => File('assets/pixure.png').absolute.path;
+
+  static String _filename(int id) => '$_date/${id}_p0_master1200.jpg';
+
+  static PixivWork _entry(int id, {bool preview = false}) => PixivWork(
+    id: '$id',
+    title: '邻图样例 $id',
+    author: '邻图作者',
+    authorId: '11111',
+    width: 520,
+    height: 550,
+    pageCount: 1,
+    preloadEligible: true,
+    cover: (
+      url: '$_base${preview ? '' : '/c/480x960'}/img-master${_filename(id)}',
+      fallback: '',
+    ),
+  );
+
+  @override
+  Future<PixivBatch> works(
+    String query,
+    int page, {
+    required PixivFeedKind kind,
+    PixivSearchFilters filters = defaultPixivSearchFilters,
+    OperationCancellation? cancellation,
+  }) async => (works: [_entry(1), _entry(2), _entry(3)], more: false);
+
+  @override
+  Future<PixivArtwork> details(
+    PixivWork work, {
+    OperationCancellation? cancellation,
+  }) async {
+    pageRequests.add(work.id);
+    final picture = _entry(int.parse(work.id), preview: true);
+    return (
+      work: restrictedDetail
+          ? PixivWork.fromJson({...picture.toHistoryJson(), 'restricted': true})
+          : picture,
+      pages: [picture],
+    );
+  }
+
+  @override
+  Future<String> image(
+    PixivImageRef image, {
+    bool refresh = false,
+    bool foreground = false,
+    OperationCancellation? cancellation,
+  }) async {
+    if (!image.url.startsWith('$_base/img-master/')) return _file;
+    final id = image.url.split('/').last.split('_').first;
+    large.add((id, foreground, cancellation));
+    if (id == '2' && foreground) return foregroundGate.future;
+    if (id == '3' && !foreground && neighborGate != null) {
+      return neighborGate!.future;
+    }
+    return _file;
+  }
 }
 
 class _ExpiredBookmark extends _FixtureSource {
@@ -330,6 +545,7 @@ void main() {
     _FixtureSource src, {
     PixivHistory? history,
     SearchPreferences? prefs,
+    GalleryLayouts? alternateLayouts,
   }) async {
     t.view.physicalSize = const Size(1240, 750);
     t.view.devicePixelRatio = 1;
@@ -339,7 +555,7 @@ void main() {
       PixureApp(
         source: src,
         localLibrary: src,
-        layouts: GalleryLayouts(),
+        layouts: alternateLayouts ?? GalleryLayouts(),
         history: history,
         preferences: prefs,
       ),
@@ -352,6 +568,452 @@ void main() {
     await t.testTextInput.receiveAction(TextInputAction.done);
     await t.pump();
   }
+
+  Future<void> galleryOpenByCard(WidgetTester t, Finder card) async {
+    await t.tap(card.hitTestable().first);
+    await t.pump(kDoubleTapTimeout);
+    await t.pumpAndSettle();
+    await t.tap(find.text('打开大图').hitTestable().first);
+    await t.pumpAndSettle();
+  }
+
+  Future<void> viewerAltArrow(
+    WidgetTester t,
+    LogicalKeyboardKey direction,
+  ) async {
+    await t.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+    await t.sendKeyEvent(direction);
+    await t.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+    await t.pumpAndSettle();
+  }
+
+  testWidgets(
+    'viewer moves across visible search works without paging or disturbing the list',
+    (t) async {
+      final src = _WorkNavigationFixture();
+      final history = PixivHistory();
+      final prefs = SearchPreferences()..blocked.add('fixture-blocked');
+      final layouts = GalleryLayouts();
+      await layouts.change(GalleryOption.manualPaging);
+      expect(layouts.enabled(GalleryOption.preloadAdjacent), isFalse);
+      await start(
+        t,
+        src,
+        history: history,
+        prefs: prefs,
+        alternateLayouts: layouts,
+      );
+      await submitArtwork(t, 'search fixture');
+      await t.pumpAndSettle();
+      final gallery = find
+          .descendant(
+            of: find.byType(CustomScrollView),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      final card = find.byKey(
+        ValueKey('work-hit-${_WorkNavigationFixture.id(11)}'),
+      );
+      await t.scrollUntilVisible(card, 150, scrollable: gallery);
+      await t.pumpAndSettle();
+      final before = t.state<ScrollableState>(gallery).position.pixels;
+      expect(before, greaterThan(0));
+      await galleryOpenByCard(t, card);
+      expect(src.pageRequests, [_WorkNavigationFixture.id(11)]);
+
+      await t.tap(find.text('下一部作品'));
+      await t.pumpAndSettle();
+      expect(src.pageRequests, [
+        _WorkNavigationFixture.id(11),
+        _WorkNavigationFixture.id(13),
+      ]);
+      expect(find.text('1 / 3'), findsOneWidget);
+      await t.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await t.pumpAndSettle();
+      expect(find.text('2 / 3'), findsOneWidget);
+      expect(src.pageRequests, hasLength(2));
+      expect(history.lastPage(_WorkNavigationFixture.id(13)), 1);
+
+      await viewerAltArrow(t, LogicalKeyboardKey.arrowLeft);
+      expect(src.pageRequests.last, _WorkNavigationFixture.id(11));
+      await viewerAltArrow(t, LogicalKeyboardKey.arrowRight);
+      expect(src.pageRequests.last, _WorkNavigationFixture.id(13));
+      expect(find.text('2 / 3'), findsOneWidget);
+      expect(src.pageRequests, hasLength(4));
+      expect(
+        history.entries.map((visit) => visit.work.id),
+        unorderedEquals([
+          _WorkNavigationFixture.id(11),
+          _WorkNavigationFixture.id(13),
+        ]),
+      );
+
+      await t.sendKeyEvent(LogicalKeyboardKey.escape);
+      await t.pumpAndSettle();
+      expect(card.hitTestable(), findsOneWidget);
+      expect(
+        t.state<ScrollableState>(gallery).position.pixels,
+        closeTo(before, 1),
+      );
+      expect(
+        src.feedRequests
+            .where((record) => record.$1 == PixivFeedKind.search)
+            .map((record) => record.$3),
+        [1],
+      );
+    },
+  );
+
+  testWidgets(
+    'ranking work navigation stops at the loaded edge and keeps immersion',
+    (t) async {
+      final src = _WorkNavigationFixture()
+        ..count = 2
+        ..blocked = -1
+        ..manga = 1;
+      final layouts = GalleryLayouts();
+      await layouts.change(GalleryOption.manualPaging);
+      await start(t, src, alternateLayouts: layouts);
+      await galleryOpenByCard(
+        t,
+        find.byKey(ValueKey('work-hit-${_WorkNavigationFixture.id(0)}')),
+      );
+      await t.sendKeyEvent(LogicalKeyboardKey.keyF);
+      await t.pumpAndSettle();
+      expect(find.text('下一部作品'), findsNothing);
+      await viewerAltArrow(t, LogicalKeyboardKey.arrowRight);
+      expect(src.pageRequests, [
+        _WorkNavigationFixture.id(0),
+        _WorkNavigationFixture.id(1),
+      ]);
+      expect(find.byTooltip('退出沉浸 (F / Esc)'), findsOneWidget);
+      await viewerAltArrow(t, LogicalKeyboardKey.arrowRight);
+      expect(src.pageRequests, hasLength(2));
+      expect(src.feedRequests.map((record) => record.$3), [1]);
+      await t.sendKeyEvent(LogicalKeyboardKey.escape);
+      await t.pumpAndSettle();
+      expect(find.text('1 / 3'), findsOneWidget);
+      final next = find
+          .ancestor(
+            of: find.text('下一部作品'),
+            matching: find.byWidgetPredicate((widget) => widget is TextButton),
+          )
+          .first;
+      expect(t.widget<TextButton>(next).onPressed, isNull);
+      await t.sendKeyEvent(LogicalKeyboardKey.escape);
+      await t.pumpAndSettle();
+      expect(find.byTooltip('榜单'), findsOneWidget);
+    },
+  );
+
+  Future<void> openAbout(WidgetTester t) async {
+    await t.tap(find.byTooltip('设置').hitTestable().first);
+    await t.pumpAndSettle();
+    final link = find.widgetWithText(ListTile, '关于');
+    await t.ensureVisible(link);
+    await t.tap(link);
+    await t.pumpAndSettle();
+  }
+
+  testWidgets(
+    'About only checks on request and can attest a selected ZIP without running it',
+    (t) async {
+      final calls = <MethodCall>[];
+      const desktop = MethodChannel('pixure/desktop');
+      final messenger = t.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(desktop, (call) async {
+        calls.add(call);
+        return switch (call.method) {
+          'pixureVersion' => '0.1.0-beta.12+23',
+          'pickUpdateZip' => 'C:/synthetic/inert.zip',
+          'openPixureRelease' => true,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(desktop, null));
+
+      final source = _UpdateFixture()
+        ..verifyError = const PixivException('fixture', code: 'wrongDigest');
+      final layouts = GalleryLayouts();
+      await start(t, source, alternateLayouts: layouts);
+      await openAbout(t);
+      expect(find.text('当前版本：0.1.0-beta.12+23'), findsOneWidget);
+      expect(source.checks, isEmpty);
+      final previews = find.byKey(const ValueKey('updates-preview'));
+      expect(t.widget<SwitchListTile>(previews).value, isFalse);
+      await t.tap(previews);
+      await t.pumpAndSettle();
+      expect(layouts.enabled(GalleryOption.previewUpdates), isTrue);
+      expect(source.checks, isEmpty);
+      await t.tap(find.text('检查更新'));
+      await t.pumpAndSettle();
+      expect(source.checks, [('0.1.0-beta.12+23', true)]);
+      expect(find.text('Synthetic release notes'), findsOneWidget);
+
+      final verify = find.text('核验本地 ZIP');
+      await t.ensureVisible(verify);
+      await t.tap(verify);
+      await t.pumpAndSettle();
+      expect(find.textContaining('SHA-256 与官方 ZIP 不一致'), findsOneWidget);
+      expect(source.verifications, [
+        ('v0.1.0-beta.13', 'C:/synthetic/inert.zip'),
+      ]);
+
+      source.verifyError = null;
+      await t.ensureVisible(verify);
+      await t.tap(verify);
+      await t.pumpAndSettle();
+      expect(find.textContaining('17 个文件'), findsOneWidget);
+
+      final download = find.text('在 GitHub 手动下载');
+      await t.ensureVisible(download);
+      await t.tap(download);
+      await t.pumpAndSettle();
+      expect(calls.last.method, 'openPixureRelease');
+      expect(calls.last.arguments, 'v0.1.0-beta.13');
+      expect(calls.map((call) => call.method), [
+        'pixureVersion',
+        'pickUpdateZip',
+        'pickUpdateZip',
+        'openPixureRelease',
+      ]);
+    },
+  );
+
+  testWidgets(
+    'About retries unavailable updates and closing cancels pending requests',
+    (t) async {
+      const desktop = MethodChannel('pixure/desktop');
+      final messenger = t.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        desktop,
+        (call) async => '0.1.0-beta.12+23',
+      );
+      addTearDown(() => messenger.setMockMethodCallHandler(desktop, null));
+      final source = _UpdateFixture()
+        ..checkError = const PixivException('fixture');
+      await start(t, source);
+      await openAbout(t);
+      await t.tap(find.text('检查更新'));
+      await t.pumpAndSettle();
+      expect(find.textContaining('现有版本没有改变'), findsOneWidget);
+      expect(find.text('核验本地 ZIP'), findsNothing);
+      source.checkError = null;
+      source.report = const UpdateCheck(UpdateStatus.current);
+      await t.tap(find.text('检查更新'));
+      await t.pumpAndSettle();
+      expect(find.text('所选通道没有更新版本。'), findsOneWidget);
+      expect(source.checks.every((call) => !call.$2), isTrue);
+
+      source.pending = Completer<UpdateCheck>();
+      await t.tap(find.text('检查更新'));
+      await t.pumpAndSettle();
+      expect(source.lastCheck?.cancelled, isFalse);
+      await t.tap(find.text('关闭').hitTestable().last);
+      await t.pumpAndSettle();
+      expect(source.lastCheck?.cancelled, isTrue);
+      source.pending!.complete(const UpdateCheck(UpdateStatus.noRelease));
+      await t.pumpAndSettle();
+      expect(find.text('关于 Pixure'), findsNothing);
+    },
+  );
+
+  Future<void> openNetwork(WidgetTester t) async {
+    final settings = find.byTooltip('设置').hitTestable().first;
+    await t.tap(settings);
+    await t.pumpAndSettle();
+    final tile = find.widgetWithText(ListTile, '网络');
+    await t.ensureVisible(tile);
+    await t.tap(tile);
+    await t.pumpAndSettle();
+  }
+
+  testWidgets(
+    'network settings test drafts, reject credentials and copy redacted results',
+    (t) async {
+      final clipboard = <String>[];
+      final messenger = t.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          clipboard.add((call.arguments as Map)['text'] as String);
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      final src = _NetworkFixture()..loginState = PixivLoginStatus.signedIn;
+      await start(t, src);
+      await openNetwork(t);
+
+      await t.tap(find.byKey(const ValueKey('network-mode')));
+      await t.pumpAndSettle();
+      await t.tap(find.text('手动代理').last);
+      await t.pumpAndSettle();
+      final proxy = find.byKey(const ValueKey('network-proxy'));
+      final testConnection = find.text('检测连接');
+      await t.enterText(
+        proxy,
+        'http://account:fixture-password@private.test:8080',
+      );
+      await t.ensureVisible(testConnection);
+      await t.tap(testConnection);
+      await t.pumpAndSettle();
+      expect(src.drafts, isEmpty);
+      await t.enterText(proxy, 'proxy.private.test:8080');
+      await t.ensureVisible(testConnection);
+      await t.tap(testConnection);
+      await t.pumpAndSettle();
+      expect(src.drafts.single.server, 'proxy.private.test:8080');
+      expect(src.saves, isEmpty);
+      expect(src.stored.mode, NetworkMode.system);
+      expect(find.textContaining('代理连接失败'), findsOneWidget);
+      expect(find.textContaining('暂时无法验证'), findsNothing);
+      expect(find.textContaining('最近已确认：Pixiv 已登录'), findsOneWidget);
+
+      final copy = find.text('复制诊断');
+      await t.ensureVisible(copy);
+      await t.tap(copy);
+      await t.pumpAndSettle();
+      expect(clipboard.single, contains('GitHub 更新源'));
+      expect(clipboard.single, isNot(contains('proxy.private.test')));
+      expect(clipboard.single, isNot(contains('fixture-password')));
+
+      await t.tap(find.text('保存网络设置'));
+      await t.pumpAndSettle();
+      expect(src.stored.mode, NetworkMode.manual);
+      final restore = find.text('恢复默认');
+      await t.ensureVisible(restore);
+      await t.tap(restore);
+      await t.pumpAndSettle();
+      expect(src.stored.mode, NetworkMode.system);
+      expect(src.stored.server, isNull);
+      expect(src.loginChecks, 1);
+    },
+  );
+
+  testWidgets(
+    'closing network settings cancels diagnostics without changing login or settings',
+    (t) async {
+      final src = _NetworkFixture()..wait = Completer<List<NetworkCheck>>();
+      await start(t, src);
+      await openNetwork(t);
+      final testConnection = find.text('检测连接');
+      await t.ensureVisible(testConnection);
+      await t.tap(testConnection);
+      await t.pumpAndSettle();
+      expect(src.lastCheck?.cancelled, isFalse);
+      await t.tap(find.text('关闭').hitTestable().last);
+      await t.pumpAndSettle();
+      expect(src.lastCheck?.cancelled, isTrue);
+      src.wait!.complete(src.checks);
+      await t.pumpAndSettle();
+      expect(find.text('网络'), findsNothing);
+      expect(src.saves, isEmpty);
+      expect(src.loginChecks, 1);
+    },
+  );
+
+  Future<void> openNeighbor(WidgetTester t) async {
+    await t.tap(find.byKey(const ValueKey('work-hit-2')).hitTestable().first);
+    await t.pump(kDoubleTapTimeout);
+    await t.pumpAndSettle();
+    await t.tap(find.text('打开大图').hitTestable().first);
+    await t.pumpAndSettle();
+  }
+
+  Future<void> releaseNeighborFrame(
+    WidgetTester t,
+    _AdjacentFixture src,
+  ) async {
+    if (!src.foregroundGate.isCompleted) {
+      src.foregroundGate.complete(_AdjacentFixture._file);
+    }
+    await t.pumpAndSettle();
+    final viewImage = find
+        .descendant(
+          of: find.byKey(const ValueKey('artwork-viewport')),
+          matching: find.byType(Image),
+        )
+        .first;
+    // In Flutter's fake clock explicitly deliver the decoder's frame. The
+    // Windows smoke also exercises actual file decoding and painting.
+    t.widget<Image>(viewImage).frameBuilder!(
+      t.element(viewImage),
+      const SizedBox.shrink(),
+      0,
+      false,
+    );
+    t.binding.scheduleFrame();
+    await t.pump();
+  }
+
+  testWidgets(
+    'gallery opt-in waits for the visible frame and cancels on return',
+    (t) async {
+      final src = _AdjacentFixture()..neighborGate = Completer<String>();
+      final layout = GalleryLayouts();
+      final history = PixivHistory();
+      await start(t, src, history: history, alternateLayouts: layout);
+      await t.tap(find.byTooltip('设置').hitTestable());
+      await t.pumpAndSettle();
+      final option = find.widgetWithText(SwitchListTile, '预加载相邻作品');
+      expect(t.widget<SwitchListTile>(option).value, isFalse);
+      await t.ensureVisible(option);
+      await t.tap(option);
+      await t.pumpAndSettle();
+      expect(layout.enabled(GalleryOption.preloadAdjacent), isTrue);
+      await t.tap(find.text('完成'));
+      await t.pumpAndSettle();
+      await openNeighbor(t);
+
+      await t.pump(const Duration(seconds: 1));
+      expect(src.large.map((request) => (request.$1, request.$2)), [
+        ('2', true),
+      ]);
+      await releaseNeighborFrame(t, src);
+      await t.pump(const Duration(milliseconds: 500));
+      expect(src.large.map((request) => (request.$1, request.$2)), [
+        ('2', true),
+        ('3', false),
+      ]);
+      final active = src.large.last.$3!;
+      expect(active.cancelled, isFalse);
+      expect(src.pageRequests, ['2']);
+      expect(history.entries.map((visit) => visit.work.id), ['2']);
+
+      await t.tap(find.byTooltip('返回图库'));
+      await t.pumpAndSettle();
+      expect(active.cancelled, isTrue);
+      src.neighborGate!.complete(_AdjacentFixture._file);
+      await t.pump(const Duration(seconds: 1));
+      expect(src.large, hasLength(2));
+    },
+  );
+
+  testWidgets(
+    'gallery does not preload with opt-in off or hidden restricted detail',
+    (t) async {
+      final src = _AdjacentFixture();
+      final layout = GalleryLayouts();
+      final history = PixivHistory();
+      await start(t, src, history: history, alternateLayouts: layout);
+      await openNeighbor(t);
+      await releaseNeighborFrame(t, src);
+      await t.pump(const Duration(milliseconds: 500));
+      expect(src.large.every((request) => request.$2), isTrue);
+
+      await t.tap(find.byTooltip('返回图库'));
+      await t.pumpAndSettle();
+      await layout.change(GalleryOption.preloadAdjacent);
+      src.restrictedDetail = true;
+      await openNeighbor(t);
+      await releaseNeighborFrame(t, src);
+      await t.pump(const Duration(milliseconds: 500));
+      expect(src.large.every((request) => request.$2), isTrue);
+      expect(src.pageRequests, ['2', '2']);
+    },
+  );
 
   test(
     'Batch deduplicates and persists naming and non-private successes',
@@ -970,6 +1632,22 @@ void main() {
     await t.pumpAndSettle();
     expect(refreshes, 1);
     expect(fallback, isA<ColoredBox>());
+  });
+
+  test('Final download rating overrides an unrestricted list entry', () async {
+    final src = _FixtureSource()..restrictedDetail = true;
+    final queue = DownloadQueue(src);
+    addTearDown(queue.dispose);
+    final done = Completer<void>();
+    queue.addListener(() {
+      if (queue.tasks.isNotEmpty && queue.current == null && !done.isCompleted) {
+        done.complete();
+      }
+    });
+    queue.addBatch([work], null, record: true);
+    await done.future.timeout(const Duration(seconds: 5));
+    expect(queue.tasks.single.state, DownloadState.saved);
+    expect(queue.history, isEmpty);
   });
 
   testWidgets('restricted detail from ID is not recorded', (t) async {

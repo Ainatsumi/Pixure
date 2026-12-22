@@ -5,9 +5,11 @@ import 'dart:io';
 import 'bridge_runtime.dart';
 import 'local_library.dart';
 import 'loading_performance.dart';
+import 'network_route.dart';
 import 'operation_cancellation.dart';
 import 'preview_cache.dart';
 import 'pixiv_source.dart';
+import 'update_source.dart';
 
 class PythonPixiv
     implements
@@ -17,7 +19,9 @@ class PythonPixiv
         DuplicateSource,
         PreviewCacheSource,
         UgoiraSource,
-        RuntimeDiagnosticsSource {
+        RuntimeDiagnosticsSource,
+        NetworkSettingsSource,
+        UpdateSource {
   PythonPixiv({BridgeRuntime? runtime}) : _runtime = runtime ?? BridgeRuntime();
 
   final BridgeRuntime _runtime;
@@ -90,6 +94,59 @@ class PythonPixiv
       count: result['count'] as int,
       skipped: result['skipped'] as int? ?? 0,
     );
+  }
+
+  @override
+  Future<NetworkRoute> networkRoute() async =>
+      NetworkRoute.fromWire(await _request('networkGet') as Json);
+
+  @override
+  Future<NetworkRoute> saveNetworkRoute(NetworkRoute route) async =>
+      NetworkRoute.fromWire(
+        await _request('networkSet', arguments: {'route': route.toWire()})
+            as Json,
+      );
+
+  @override
+  Future<List<NetworkCheck>> checkNetwork(
+    NetworkRoute route,
+    OperationCancellation cancellation,
+  ) async => NetworkCheck.read(
+    await _request(
+      'networkProbe',
+      arguments: {'route': route.toWire()},
+      timeout: const Duration(seconds: 30),
+      cancellation: cancellation,
+    ),
+  );
+
+  @override
+  Future<UpdateCheck> checkUpdates(
+    String current,
+    bool includePreviews,
+    OperationCancellation cancellation,
+  ) async => UpdateCheck.fromWire(
+    await _request(
+      'updateCheck',
+      arguments: {'current': current, 'previews': includePreviews},
+      timeout: const Duration(seconds: 26),
+      cancellation: cancellation,
+    ) as Json,
+  );
+
+  @override
+  Future<UpdateVerification> verifyUpdate(
+    String tag,
+    String localZip,
+    OperationCancellation cancellation,
+  ) async {
+    final result = await _request(
+      'updateVerify',
+      arguments: {'tag': tag, 'path': localZip},
+      timeout: const Duration(seconds: 45),
+      cancellation: cancellation,
+    ) as Json;
+    return (files: result['files'] as int, sha256: result['sha256'] as String);
   }
 
   @override
@@ -360,7 +417,7 @@ class PythonPixiv
   }
 
   @override
-  Future<String> download(
+  Future<DownloadResult> download(
     PixivWork work, {
     String? directory,
     int? pageIndex,
@@ -369,9 +426,10 @@ class PythonPixiv
     OperationCancellation? cancellation,
     required DownloadProgress onProgress,
   }) async {
-    return await _request(
+    final result = await _request(
       'download',
       arguments: {
+        'includeRating': true,
         'work': work.id,
         'directory': directory,
         'pageIndex': pageIndex,
@@ -386,7 +444,14 @@ class PythonPixiv
       timeout: null,
       onProgress: onProgress,
       cancellation: cancellation,
-    ) as String;
+    );
+    // Older bridges cannot confirm the final rating.
+    if (result is String) return (folder: result, allowHistory: false);
+    final data = result as Json;
+    return (
+      folder: data['folder'] as String,
+      allowHistory: data['allowHistory'] == true,
+    );
   }
 
   Future<Object?> _request(

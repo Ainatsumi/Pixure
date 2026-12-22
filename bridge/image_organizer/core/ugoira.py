@@ -8,12 +8,13 @@ import re
 import struct
 from tempfile import NamedTemporaryFile, SpooledTemporaryFile
 from urllib.parse import urlsplit
-from urllib.request import Request, build_opener
+from urllib.request import Request
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED, ZIP_STORED
 
 from PIL import Image
 
-from .pixiv import _NoRedirect, _check_cancel
+from .network_routes import open_network
+from .pixiv import _check_cancel
 
 LIMIT = 64 * 1024 * 1024
 
@@ -40,7 +41,7 @@ def validate(meta, work):
 
 def _fetch(url, output, cancel):
     req = Request(url, headers={"Referer": "https://www.pixiv.net/"})
-    with build_opener(_NoRedirect()).open(req, timeout=15) as response:
+    with open_network(req, timeout=15) as response:
         if response.status != 200:
             raise OSError("动图请求失败。")
         while chunk := response.read(256 * 1024):

@@ -19,6 +19,9 @@ from image_organizer.core.local_images import duplicate_groups, local_preview, s
 from image_organizer.core.preview_cache import PreviewCache
 from image_organizer.core.edge_session import edge_executable
 from image_organizer.core.image_work import ImageWork
+from image_organizer.core.network_routes import NetworkRoute, load_route, save_route, using_route
+from image_organizer.core.network_diagnostics import diagnose
+from image_organizer.core.update_checks import UpdateCheckError, Updates
 from image_organizer.core import performance
 from image_organizer.core.pixiv import PixivLoginRequired, _ID, artwork_id
 from image_organizer.core.pixiv_gallery import (
@@ -39,6 +42,7 @@ def serialize(item: PixivItem) -> dict:
         "tags": item.tags,
         "restricted": item.restricted,
         "animated": item.animated,
+        "preloadEligible": item.preload_eligible,
         "width": item.width or 0,
         "height": item.height or 0,
         "pageCount": item.page_count,
@@ -52,6 +56,8 @@ def serialize(item: PixivItem) -> dict:
 class Bridge:
     def __init__(self) -> None:
         self.home = default_home()
+        self.network, self.network_recovered = load_route(self.home)
+        self.updates = Updates()
         self.preview_cache = PreviewCache(self.home)
         self.gallery = PixivGallery(self.home, self.preview_cache)
         self.local_cache = self.preview_cache.path("local", "")
@@ -101,12 +107,15 @@ class Bridge:
         try:
             if cancel is not None and cancel.is_set():
                 raise InterruptedError("操作已取消。")
-            message["result"] = self.dispatch(request, cancel)
+            with using_route(self.network):
+                message["result"] = self.dispatch(request, cancel)
             if cancel is not None and cancel.is_set() and request["op"] not in ("download", "localScan"):
                 message.pop("result", None)
                 raise InterruptedError("操作已取消。")
         except InterruptedError as error:
             message.update(error=str(error), code="cancelled")
+        except UpdateCheckError as error:
+            message.update(error=str(error), code=error.code)
         except FileExistsError as error:
             message.update(error=str(error), code="exists")
         except PixivLoginRequired as error:
@@ -138,6 +147,19 @@ class Bridge:
                 edge = False
             return {"version": 1, "downloadRoot": str(self.home / "pixiv"),
                     "checks": {"edge": edge}}
+        if operation == "networkGet":
+            return {**self.network.wire(), "recovered": self.network_recovered}
+        if operation == "networkSet":
+            route = NetworkRoute.from_wire(request.get("route"))
+            save_route(self.home, route)
+            self.network, self.network_recovered = route, False
+            return self.network.wire()
+        if operation == "networkProbe":
+            return diagnose(NetworkRoute.from_wire(request.get("route")), cancel)
+        if operation == "updateCheck":
+            return self.updates.check(request.get("current"), request.get("previews"), cancel)
+        if operation == "updateVerify":
+            return self.updates.verify(request.get("path"), request.get("tag"), cancel)
         if operation == "cacheStats":
             return self.preview_cache.snapshot()
         if operation == "cacheLimit":
@@ -286,12 +308,14 @@ class Bridge:
                 self.send({"id": request["id"], "progress": message, "done": done, "total": total,
                            "folder": str(destination / work)})
 
+            include_rating = request.get("includeRating") is True
             path = self.gallery.download(
                 work, destination, progress, cancel, page_index=page_index,
                 save_copy=request.get("saveCopy") is True,
                 naming=request.get("naming"),
+                **({"include_rating": True} if include_rating else {}),
             )
-            return str(path)
+            return path if include_rating else str(path)
         raise ValueError("未知的 Pixiv 桥接请求。")
 
 def main() -> None:
@@ -306,6 +330,8 @@ def main() -> None:
         ThreadPoolExecutor(max_workers=1) as local,
         ThreadPoolExecutor(max_workers=1) as suggestions,
         ThreadPoolExecutor(max_workers=1) as settings,
+        ThreadPoolExecutor(max_workers=1) as diagnostics,
+        ThreadPoolExecutor(max_workers=1) as updates,
     ):
         try:
             for line in sys.stdin:
@@ -325,7 +351,7 @@ def main() -> None:
                     bridge.execute(request)
                 else:
                     cancellable = operation in (
-                        "download", "localScan", "duplicates", "localPreview", "image", "searchTags", "artwork", "detail", "works", "ugoira",
+                        "download", "localScan", "duplicates", "localPreview", "image", "searchTags", "artwork", "detail", "works", "ugoira", "networkProbe", "updateCheck", "updateVerify",
                     )
                     cancel = bridge.register(request["id"]) if cancellable else None
                     full_local = operation == "localPreview" and request.get("maxEdge") is None
@@ -338,12 +364,14 @@ def main() -> None:
                     worker = {
                         "localPreview": local_images, "localScan": local, "duplicates": local, "download": downloads,
                         "searchTags": suggestions, "ugoira": local_images, "cacheStats": settings,
-                        "cacheLimit": settings, "cacheClear": settings,
+                        "cacheLimit": settings, "cacheClear": settings, "networkGet": settings,
+                        "networkSet": settings, "networkProbe": diagnostics,
+                        "updateCheck": updates, "updateVerify": updates,
                     }.get(operation, session)
                     worker.submit(bridge.execute, request, cancel)
         finally:
             bridge.stop()
-            for worker in (session, downloads, local_images, local, suggestions, settings):
+            for worker in (session, downloads, local_images, local, suggestions, settings, diagnostics, updates):
                 worker.shutdown(wait=False, cancel_futures=True)
 
 if __name__ == "__main__":
